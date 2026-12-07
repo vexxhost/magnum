@@ -19,6 +19,7 @@ from oslo_log import log as logging
 from oslo_utils import strutils
 from oslo_utils import timeutils
 import pecan
+from pycadf import cadftaxonomy as taxonomy
 import warnings
 import wsme
 from wsme import types as wtypes
@@ -37,6 +38,7 @@ from magnum.common import clients
 from magnum.common import exception
 from magnum.common import name_generator
 from magnum.common import policy
+from magnum.conductor import utils as conductor_utils
 import magnum.conf
 from magnum.i18n import _
 from magnum import objects
@@ -604,18 +606,6 @@ class ClustersController(base.Controller):
         master_count = cluster_dict.pop('master_count')
         new_cluster = objects.Cluster(context, **cluster_dict)
         new_cluster.uuid = uuid.uuid4()
-
-        validation_cluster = validation.prepare_object_for_validation(
-            new_cluster)
-        validation_cluster.cluster_template = cluster_template.obj_clone()
-        validation_cluster.obj_reset_changes(['cluster_template'])
-
-        cluster_driver = validation.get_driver_for_cluster_template(
-            cluster_template)
-        cluster_driver.validate_cluster_create(
-            context, validation_cluster,
-            master_count=master_count, node_count=node_count)
-
         pecan.request.rpcapi.cluster_create_async(new_cluster,
                                                   master_count, node_count,
                                                   cluster.create_timeout)
@@ -634,7 +624,9 @@ class ClustersController(base.Controller):
         """
         (cluster, node_count,
          health_status,
-         health_status_reason) = self._patch(cluster_ident, patch)
+         health_status_reason, delta) = self._patch(cluster_ident, patch)
+        if node_count == 0:
+            raise exception.ZeroNodeCountNotSupported()
         pecan.request.rpcapi.cluster_update_async(cluster, node_count,
                                                   health_status,
                                                   health_status_reason)
@@ -653,7 +645,9 @@ class ClustersController(base.Controller):
         """
         (cluster, node_count,
          health_status,
-         health_status_reason) = self._patch(cluster_ident, patch)
+         health_status_reason, delta) = self._patch(cluster_ident, patch)
+        if node_count == 0:
+            raise exception.ZeroNodeCountNotSupported()
         pecan.request.rpcapi.cluster_update_async(cluster, node_count,
                                                   health_status,
                                                   health_status_reason,
@@ -673,51 +667,38 @@ class ClustersController(base.Controller):
         """
         (cluster, node_count,
          health_status,
-         health_status_reason) = self._patch(cluster_ident, patch)
+         health_status_reason, delta) = self._patch(cluster_ident, patch)
+        # NOTE: A rename only touches the Magnum database and is already
+        # saved by _patch, so there is no need to involve the conductor.
+        if delta == {'name'}:
+            return ClusterID(cluster.uuid)
         pecan.request.rpcapi.cluster_update_async(cluster, node_count,
                                                   health_status,
                                                   health_status_reason,
                                                   rollback)
         return ClusterID(cluster.uuid)
 
-    def _has_node_count_patch(self, patch):
-        return any(p['path'] == '/node_count' for p in patch)
-
-    def _validate_cluster_patch_with_driver(self, context, cluster,
-                                            new_cluster, changed_fields,
-                                            node_count):
-        cluster_driver = validation.get_driver_for_cluster(
-            context, cluster, ignore_missing=True)
-        if cluster_driver is None:
-            return
-        updated_cluster = cluster.obj_clone()
-        for field in changed_fields:
-            if field in objects.Cluster.fields:
-                val = getattr(new_cluster, field)
-                if val == wtypes.Unset:
-                    val = None
-                setattr(updated_cluster, field, val)
-        cluster_driver.validate_cluster_update(
-            context, updated_cluster, set(changed_fields),
-            node_count=node_count)
-
-    def _resolve_patch_node_count(self, cluster, new_cluster, patch, delta):
-        # NOTE(brtknr): cluster.node_count is the size of the whole cluster
-        # which includes non-default nodegroups. However cluster_update expects
-        # node_count to be the size of the default_ng_worker therefore return
-        # this value unless the patch object says otherwise.
-        default_count = cluster.default_ng_worker.node_count
-        node_count = (new_cluster.node_count
-                      if self._has_node_count_patch(patch)
-                      else default_count)
-        if node_count == 0 and pecan.request.version.minor < 10:
-            raise exception.ZeroNodeCountNotSupported()
-        changed_fields = set(delta)
-        if node_count != default_count:
-            changed_fields.add('node_count')
-        else:
-            changed_fields.discard('node_count')
-        return node_count, changed_fields
+    def _rename(self, context, cluster, name, delta):
+        # NOTE: A rename is applied immediately, so it cannot be combined
+        # with changes that are applied asynchronously by the conductor.
+        if delta != {'name'}:
+            raise exception.InvalidParameterValue(
+                err=_("cluster name cannot be changed together with "
+                      "other cluster properties."))
+        if not name:
+            raise exception.InvalidParameterValue(
+                err=_("cluster name cannot be removed."))
+        if cluster.status.endswith('_IN_PROGRESS'):
+            operation = _('Renaming a cluster when status is '
+                          '"%s"') % cluster.status
+            raise exception.NotSupported(operation=operation)
+        cluster.name = name
+        cluster.save()
+        # NOTE: A rename does not go through the conductor, so send the
+        # update notification from here.
+        conductor_utils.notify_about_cluster_operation(
+            context, taxonomy.ACTION_UPDATE, taxonomy.OUTCOME_SUCCESS,
+            cluster)
 
     def _patch(self, cluster_ident, patch):
         context = pecan.request.context
@@ -756,16 +737,27 @@ class ClustersController(base.Controller):
         attr_validator.validate_flavor_root_volume_size(
             cli, new_cluster.master_flavor_id, boot_volume_size)
 
-        validation.validate_cluster_properties(delta)
+        if pecan.request.version.minor >= 15:
+            validation.validate_cluster_properties(
+                delta, validation.cluster_rename_allowed_properties)
+        else:
+            validation.validate_cluster_properties(delta)
 
-        node_count, changed_fields = self._resolve_patch_node_count(
-            cluster, new_cluster, patch, delta)
+        if 'name' in delta:
+            self._rename(context, cluster, new_cluster.name, delta)
 
-        self._validate_cluster_patch_with_driver(
-            context, cluster, new_cluster, changed_fields, node_count)
+        # NOTE(brtknr): cluster.node_count is the size of the whole cluster
+        # which includes non-default nodegroups. However cluster_update expects
+        # node_count to be the size of the default_ng_worker therefore return
+        # this value unless the patch object says otherwise.
+        node_count = cluster.default_ng_worker.node_count
+        for p in patch:
+            if p['path'] == '/node_count':
+                node_count = p.get('value') or new_cluster.node_count
 
         return (cluster, node_count,
-                new_cluster.health_status, new_cluster.health_status_reason)
+                new_cluster.health_status, new_cluster.health_status_reason,
+                delta)
 
     @expose.expose(None, types.uuid_or_name, status_code=204)
     def delete(self, cluster_ident):

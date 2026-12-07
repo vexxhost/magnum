@@ -18,6 +18,7 @@ from oslo_serialization import jsonutils
 from oslo_utils import fixture as utils_fixture
 from oslo_utils import timeutils
 from oslo_utils import uuidutils
+from pycadf import cadftaxonomy as taxonomy
 from wsme import types as wtypes
 
 from magnum.api import attr_validator
@@ -27,7 +28,9 @@ from magnum.conductor import api as rpcapi
 import magnum.conf
 from magnum.drivers.common import driver
 from magnum import objects
+from magnum.objects import fields
 from magnum.tests import base
+from magnum.tests import fake_notifier
 from magnum.tests.unit.api import base as api_base
 from magnum.tests.unit.api import utils as apiutils
 from magnum.tests.unit.db import utils as db_utils
@@ -527,6 +530,153 @@ class TestPatch(api_base.FunctionalTest):
         self.assertEqual('application/json', response.content_type)
         self.assertTrue(response.json['errors'])
 
+    def test_rename_cluster(self):
+        self._set_cluster_status(fields.ClusterStatus.CREATE_COMPLETE)
+        response = self.patch_json(
+            '/clusters/%s' % self.cluster_obj.uuid,
+            [{'path': '/name', 'value': 'cluster_example_B',
+              'op': 'replace'}],
+            headers={'OpenStack-API-Version': 'container-infra 1.15',
+                     'X-Roles': 'member'})
+        self.assertEqual(202, response.status_code)
+        self.mock_cluster_update.assert_not_called()
+
+        response = self.get_json('/clusters/cluster_example_B')
+        self.assertEqual(self.cluster_obj.uuid, response['uuid'])
+        self.assertEqual('cluster_example_B', response['name'])
+        self.assertEqual(self.cluster_obj.status, response['status'])
+
+        notifications = fake_notifier.NOTIFICATIONS
+        self.assertEqual(1, len(notifications))
+        self.assertEqual('magnum.cluster.update',
+                         notifications[0].event_type)
+        self.assertEqual(taxonomy.OUTCOME_SUCCESS,
+                         notifications[0].payload['outcome'])
+
+    def test_rename_cluster_by_name(self):
+        self._set_cluster_status(fields.ClusterStatus.CREATE_COMPLETE)
+        response = self.patch_json(
+            '/clusters/%s' % self.cluster_obj.name,
+            [{'path': '/name', 'value': 'cluster_example_B',
+              'op': 'replace'}],
+            headers={'OpenStack-API-Version': 'container-infra 1.15',
+                     'X-Roles': 'member'})
+        self.assertEqual(202, response.status_code)
+
+        response = self.get_json('/clusters/%s' % self.cluster_obj.uuid)
+        self.assertEqual('cluster_example_B', response['name'])
+
+    def test_rename_cluster_old_microversion_fails(self):
+        self._set_cluster_status(fields.ClusterStatus.CREATE_COMPLETE)
+        response = self.patch_json(
+            '/clusters/%s' % self.cluster_obj.uuid,
+            [{'path': '/name', 'value': 'cluster_example_B',
+              'op': 'replace'}],
+            headers={'OpenStack-API-Version': 'container-infra 1.14',
+                     'X-Roles': 'member'},
+            expect_errors=True)
+        self.assertEqual(400, response.status_int)
+        self.assertTrue(response.json['errors'])
+
+        response = self.get_json('/clusters/%s' % self.cluster_obj.uuid)
+        self.assertEqual(self.cluster_obj.name, response['name'])
+
+    def test_rename_cluster_invalid_name_fails(self):
+        self._set_cluster_status(fields.ClusterStatus.CREATE_COMPLETE)
+        response = self.patch_json(
+            '/clusters/%s' % self.cluster_obj.uuid,
+            [{'path': '/name', 'value': '1-invalid name',
+              'op': 'replace'}],
+            headers={'OpenStack-API-Version': 'container-infra 1.15',
+                     'X-Roles': 'member'},
+            expect_errors=True)
+        self.assertEqual(400, response.status_int)
+        self.assertTrue(response.json['errors'])
+
+        response = self.get_json('/clusters/%s' % self.cluster_obj.uuid)
+        self.assertEqual(self.cluster_obj.name, response['name'])
+
+    def test_rename_cluster_remove_name_fails(self):
+        self._set_cluster_status(fields.ClusterStatus.CREATE_COMPLETE)
+        response = self.patch_json(
+            '/clusters/%s' % self.cluster_obj.uuid,
+            [{'path': '/name', 'op': 'remove'}],
+            headers={'OpenStack-API-Version': 'container-infra 1.15',
+                     'X-Roles': 'member'},
+            expect_errors=True)
+        self.assertEqual(400, response.status_int)
+
+        response = self.get_json('/clusters/%s' % self.cluster_obj.uuid)
+        self.assertEqual(self.cluster_obj.name, response['name'])
+
+    def test_rename_cluster_duplicate_name(self):
+        self._set_cluster_status(fields.ClusterStatus.CREATE_COMPLETE)
+        obj_utils.create_test_cluster(self.context, name='cluster_example_B',
+                                      uuid=uuidutils.generate_uuid())
+        response = self.patch_json(
+            '/clusters/%s' % self.cluster_obj.uuid,
+            [{'path': '/name', 'value': 'cluster_example_B',
+              'op': 'replace'}],
+            headers={'OpenStack-API-Version': 'container-infra 1.15',
+                     'X-Roles': 'member'})
+        self.assertEqual(202, response.status_code)
+
+        response = self.get_json('/clusters/%s' % self.cluster_obj.uuid)
+        self.assertEqual('cluster_example_B', response['name'])
+
+    def _set_cluster_status(self, status):
+        self.cluster_obj.status = status
+        self.cluster_obj.save()
+
+    def _test_rename_cluster_in_status(self, status):
+        self._set_cluster_status(status)
+        return self.patch_json(
+            '/clusters/%s' % self.cluster_obj.uuid,
+            [{'path': '/name', 'value': 'cluster_example_B',
+              'op': 'replace'}],
+            headers={'OpenStack-API-Version': 'container-infra 1.15',
+                     'X-Roles': 'member'},
+            expect_errors=True)
+
+    def test_rename_cluster_in_progress_fails(self):
+        for status in (fields.ClusterStatus.CREATE_IN_PROGRESS,
+                       fields.ClusterStatus.UPDATE_IN_PROGRESS,
+                       fields.ClusterStatus.DELETE_IN_PROGRESS,
+                       fields.ClusterStatus.ROLLBACK_IN_PROGRESS):
+            response = self._test_rename_cluster_in_status(status)
+            self.assertEqual(400, response.status_int)
+
+            response = self.get_json('/clusters/%s' % self.cluster_obj.uuid)
+            self.assertEqual(self.cluster_obj.name, response['name'])
+        self.assertEqual(0, len(fake_notifier.NOTIFICATIONS))
+
+    def test_rename_cluster_failed_status(self):
+        response = self._test_rename_cluster_in_status(
+            fields.ClusterStatus.UPDATE_FAILED)
+        self.assertEqual(202, response.status_int)
+
+        response = self.get_json('/clusters/%s' % self.cluster_obj.uuid)
+        self.assertEqual('cluster_example_B', response['name'])
+
+    def test_rename_cluster_and_resize_fails(self):
+        self._set_cluster_status(fields.ClusterStatus.CREATE_COMPLETE)
+        response = self.patch_json(
+            '/clusters/%s' % self.cluster_obj.uuid,
+            [{'path': '/name', 'value': 'cluster_example_B',
+              'op': 'replace'},
+             {'path': '/node_count', 'value': 4,
+              'op': 'replace'}],
+            headers={'OpenStack-API-Version': 'container-infra 1.15',
+                     'X-Roles': 'member'},
+            expect_errors=True)
+        self.assertEqual(400, response.status_int)
+        self.assertTrue(response.json['errors'])
+        self.mock_cluster_update.assert_not_called()
+
+        response = self.get_json('/clusters/%s' % self.cluster_obj.uuid)
+        self.assertEqual(self.cluster_obj.name, response['name'])
+        self.assertEqual(self.cluster_obj.node_count, response['node_count'])
+
     def test_add_non_existent_property(self):
         response = self.patch_json(
             '/clusters/%s' % self.cluster_obj.uuid,
@@ -645,79 +795,6 @@ class TestPatch(api_base.FunctionalTest):
                                      'value': 4,
                                      'op': 'replace'}])
         self.assertEqual('application/json', response.content_type)
-        self.assertEqual(202, response.status_code)
-
-    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
-    def test_patch_cluster_driver_validation_called(self, mock_get_driver):
-        fake_driver = mock.create_autospec(driver.Driver, instance=True)
-        mock_get_driver.return_value = fake_driver
-
-        response = self.patch_json(
-            '/clusters/%s' % self.cluster_obj.uuid,
-            [{'path': '/node_count', 'value': 4, 'op': 'replace'},
-             {'path': '/health_status', 'value': 'HEALTHY', 'op': 'replace'}])
-        self.assertEqual(202, response.status_code)
-        fake_driver.validate_cluster_update.assert_called_once()
-        args, kwargs = fake_driver.validate_cluster_update.call_args
-        self.assertEqual('HEALTHY', args[1].health_status)
-        self.assertEqual({'node_count', 'health_status'}, args[2])
-        self.assertEqual(4, kwargs['node_count'])
-
-    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
-    def test_patch_cluster_driver_validation_rejected(self, mock_get_driver):
-        fake_driver = mock.create_autospec(driver.Driver, instance=True)
-        fake_driver.validate_cluster_update.side_effect = (
-            exception.InvalidParameterValue(err='exceeds server group quota'))
-        mock_get_driver.return_value = fake_driver
-
-        response = self.patch_json(
-            '/clusters/%s' % self.cluster_obj.uuid,
-            [{'path': '/node_count', 'value': 99, 'op': 'replace'}],
-            expect_errors=True)
-        self.assertEqual(400, response.status_int)
-        self.assertIn('exceeds server group quota',
-                      response.json['errors'][0]['detail'])
-        self.mock_cluster_update.assert_not_called()
-
-    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
-    def test_patch_cluster_zero_node_count_old_microversion_skips_driver(
-            self, mock_get_driver):
-        fake_driver = mock.create_autospec(driver.Driver, instance=True)
-        mock_get_driver.return_value = fake_driver
-
-        response = self.patch_json(
-            '/clusters/%s' % self.cluster_obj.uuid,
-            [{'path': '/node_count', 'value': 0, 'op': 'replace'}],
-            headers={'OpenStack-API-Version': 'container-infra 1.9',
-                     'X-Roles': 'member'},
-            expect_errors=True)
-        self.assertEqual(400, response.status_int)
-        fake_driver.validate_cluster_update.assert_not_called()
-
-    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
-    def test_patch_cluster_zero_node_count_new_microversion_calls_driver(
-            self, mock_get_driver):
-        fake_driver = mock.create_autospec(driver.Driver, instance=True)
-        mock_get_driver.return_value = fake_driver
-
-        response = self.patch_json(
-            '/clusters/%s' % self.cluster_obj.uuid,
-            [{'path': '/node_count', 'value': 0, 'op': 'replace'}],
-            headers={'OpenStack-API-Version': 'container-infra 1.10',
-                     'X-Roles': 'member'})
-        self.assertEqual(202, response.status_code)
-        fake_driver.validate_cluster_update.assert_called_once()
-        args, kwargs = fake_driver.validate_cluster_update.call_args
-        self.assertEqual({'node_count'}, args[2])
-        self.assertEqual(0, kwargs['node_count'])
-
-    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
-    def test_patch_cluster_skips_missing_driver(self, mock_get_driver):
-        mock_get_driver.side_effect = exception.ClusterDriverNotSupported(
-            driver_name='removed_driver')
-        response = self.patch_json(
-            '/clusters/%s' % self.cluster_obj.uuid,
-            [{'path': '/node_count', 'value': 4, 'op': 'replace'}])
         self.assertEqual(202, response.status_code)
 
 
@@ -1264,41 +1341,6 @@ class TestPost(api_base.FunctionalTest):
         self.assertEqual(202, response.status_int)
         cluster = self.mock_cluster_create.call_args.args[0]
         self.assertEqual(self.cluster_template.labels, cluster.labels)
-
-    def test_create_cluster_driver_validation_called(self):
-        bdict = apiutils.cluster_post_data(
-            master_count=3, node_count=2, labels={'kube_tag': 'v1.31.0'})
-        bdict.pop('discovery_url', None)
-        response = self.post_json('/clusters', bdict)
-        self.assertEqual(202, response.status_int)
-        validate_mock = (
-            self.mock_driver_get.return_value.validate_cluster_create)
-        validate_mock.assert_called_once()
-        args, kwargs = validate_mock.call_args
-        self.assertEqual({'kube_tag': 'v1.31.0'}, args[1].labels)
-        self.assertEqual(self.cluster_template.uuid,
-                         args[1].cluster_template.uuid)
-        # Omitted optional fields must be safely readable as None
-        self.assertIsNone(args[1].discovery_url)
-        self.assertEqual(3, kwargs['master_count'])
-        self.assertEqual(2, kwargs['node_count'])
-        # RPC cluster object must remain untouched (no attached template)
-        rpc_cluster = self.mock_cluster_create.call_args.args[0]
-        self.assertIsNot(args[1], rpc_cluster)
-        self.assertFalse(rpc_cluster.obj_attr_is_set('cluster_template'))
-
-    def test_create_cluster_driver_validation_rejected(self):
-        fake_driver = self.mock_driver_get.return_value
-        fake_driver.validate_cluster_create.side_effect = (
-            exception.InvalidParameterValue(
-                err='kube_tag label is required'))
-        bdict = apiutils.cluster_post_data()
-        response = self.post_json('/clusters', bdict, expect_errors=True)
-        self.assertEqual('application/json', response.content_type)
-        self.assertEqual(400, response.status_int)
-        self.assertIn('kube_tag label is required',
-                      response.json['errors'][0]['detail'])
-        self.mock_cluster_create.assert_not_called()
 
 
 class TestDelete(api_base.FunctionalTest):

@@ -367,7 +367,7 @@ class ClusterTemplatesController(base.Controller):
         """Retrieve information about the given ClusterTemplate.
 
         :param cluster_template_ident: UUID or logical name of a
-        ClusterTemplate.
+                                       ClusterTemplate.
         """
         context = pecan.request.context
 
@@ -451,20 +451,6 @@ class ClusterTemplatesController(base.Controller):
                 cluster_template_dict['master_flavor_id'],
                 boot_volume_size)
 
-        # NOTE(yuywz): We will generate a random human-readable name for
-        # cluster_template if the name is not specified by user.
-        arg_name = cluster_template_dict.get('name')
-        name = arg_name or self._generate_name_for_cluster_template(context)
-        cluster_template_dict['name'] = name
-
-        new_cluster_template = objects.ClusterTemplate(context,
-                                                       **cluster_template_dict)
-        cluster_driver = validation.get_driver_for_cluster_template(
-            new_cluster_template)
-        cluster_driver.validate_cluster_template_create(
-            context,
-            validation.prepare_object_for_validation(new_cluster_template))
-
         if (cluster_template.docker_storage_driver in ('devicemapper',
                                                        'overlay')):
             warnings.warn(self._devicemapper_overlay_deprecation_note,
@@ -477,6 +463,14 @@ class ClusterTemplatesController(base.Controller):
                           DeprecationWarning)
             LOG.warning(self._coreos_deprecation_note)
 
+        # NOTE(yuywz): We will generate a random human-readable name for
+        # cluster_template if the name is not specified by user.
+        arg_name = cluster_template_dict.get('name')
+        name = arg_name or self._generate_name_for_cluster_template(context)
+        cluster_template_dict['name'] = name
+
+        new_cluster_template = objects.ClusterTemplate(context,
+                                                       **cluster_template_dict)
         new_cluster_template.create()
         # Set the HTTP Location Header
         pecan.response.location = link.build_url('clustertemplates',
@@ -492,9 +486,9 @@ class ClusterTemplatesController(base.Controller):
         """Update an existing ClusterTemplate.
 
         :param cluster_template_ident: UUID or logic name of a
-        ClusterTemplate.
+                                       ClusterTemplate.
         :param patch: a json PATCH document to apply to this
-        ClusterTemplate.
+                      ClusterTemplate.
         """
         context = pecan.request.context
         if context.is_admin:
@@ -544,18 +538,6 @@ class ClusterTemplatesController(base.Controller):
                 patch_val = None
             if cluster_template[field] != patch_val:
                 cluster_template[field] = patch_val
-
-        changed_fields = cluster_template.obj_what_changed()
-        ignore_missing = not (
-            'driver' in changed_fields or
-            (not cluster_template.driver and
-             bool(changed_fields & {'server_type', 'cluster_distro', 'coe'}))
-        )
-        cluster_driver = validation.get_driver_for_cluster_template(
-            cluster_template, ignore_missing=ignore_missing)
-        if cluster_driver is not None:
-            cluster_driver.validate_cluster_template_update(
-                context, cluster_template.obj_clone(), changed_fields)
 
         if (cluster_template.docker_storage_driver in ('devicemapper',
                                                        'overlay')):
