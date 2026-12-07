@@ -24,6 +24,7 @@ from magnum.api import attr_validator
 from magnum.api.controllers.v1 import cluster_template as api_cluster_template
 from magnum.common import exception
 from magnum.common import policy as magnum_policy
+from magnum.drivers.common import driver
 from magnum.tests import base
 from magnum.tests.unit.api import base as api_base
 from magnum.tests.unit.api import utils as apiutils
@@ -641,6 +642,72 @@ class TestPatch(api_base.FunctionalTest):
                                    expect_errors=True)
         self.assertEqual(200, response.status_int)
 
+    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
+    def test_update_cluster_template_driver_validation_called(
+            self, mock_get_driver):
+        fake_driver = mock.create_autospec(driver.Driver, instance=True)
+        mock_get_driver.return_value = fake_driver
+
+        response = self.patch_json(
+            '/clustertemplates/%s' % self.cluster_template.uuid,
+            [{'path': '/labels', 'value': "{'kube_tag': 'v1.31.0'}",
+              'op': 'replace'}])
+        self.assertEqual(200, response.status_int)
+        fake_driver.validate_cluster_template_update.assert_called_once()
+        _ctx, ct_arg, changed = (
+            fake_driver.validate_cluster_template_update.call_args.args)
+        self.assertEqual({'kube_tag': 'v1.31.0'}, ct_arg.labels)
+        self.assertEqual({'labels'}, changed)
+
+    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
+    def test_update_cluster_template_driver_validation_rejected(
+            self, mock_get_driver):
+        fake_driver = mock.create_autospec(driver.Driver, instance=True)
+        fake_driver.validate_cluster_template_update.side_effect = (
+            exception.InvalidParameterValue(err='unsupported label'))
+        mock_get_driver.return_value = fake_driver
+
+        response = self.patch_json(
+            '/clustertemplates/%s' % self.cluster_template.uuid,
+            [{'path': '/name', 'value': 'should-not-save', 'op': 'replace'}],
+            expect_errors=True)
+        self.assertEqual(400, response.status_int)
+        self.assertIn('unsupported label',
+                      response.json['errors'][0]['detail'])
+        refreshed = self.get_json(
+            '/clustertemplates/%s' % self.cluster_template.uuid)
+        self.assertNotEqual('should-not-save', refreshed['name'])
+
+    def test_update_cluster_template_invalid_driver_rejected(self):
+        response = self.patch_json(
+            '/clustertemplates/%s' % self.cluster_template.uuid,
+            [{'path': '/driver', 'value': 'nonexistent_driver',
+              'op': 'replace'}],
+            expect_errors=True)
+        self.assertEqual(400, response.status_int)
+        self.assertTrue(response.json['errors'])
+
+    def test_update_cluster_template_remove_driver_unsupported_rejected(self):
+        self.cluster_template.driver = 'existing_driver'
+        self.cluster_template.cluster_distro = 'unsupported_os'
+        self.cluster_template.save()
+        response = self.patch_json(
+            '/clustertemplates/%s' % self.cluster_template.uuid,
+            [{'path': '/driver', 'op': 'remove'}],
+            expect_errors=True)
+        self.assertEqual(400, response.status_int)
+        self.assertTrue(response.json['errors'])
+
+    def test_update_cluster_template_non_driver_field_skips_missing_driver(
+            self):
+        self.cluster_template.driver = 'removed_legacy_driver'
+        self.cluster_template.save()
+        response = self.patch_json(
+            '/clustertemplates/%s' % self.cluster_template.uuid,
+            [{'path': '/name', 'value': 'legacy-renamed', 'op': 'replace'}])
+        self.assertEqual(200, response.status_int)
+        self.assertEqual('legacy-renamed', response.json['name'])
+
 
 class TestPost(api_base.FunctionalTest):
 
@@ -1228,8 +1295,12 @@ class TestPost(api_base.FunctionalTest):
             response.json['created_at']).replace(tzinfo=None)
         self.assertEqual(test_time, return_created_at)
 
+    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
     @mock.patch('magnum.api.attr_validator.validate_image')
-    def test_create_cluster_template_with_driver_name(self, mock_image_data):
+    def test_create_cluster_template_with_driver_name(
+            self, mock_image_data, mock_get_driver):
+        mock_get_driver.return_value = mock.create_autospec(
+            driver.Driver, instance=True)
         mock_image = {'name': 'mock_name',
                       'os_distro': 'fedora-coreos',
                       'magnum_driver': 'mock_driver'}
@@ -1239,6 +1310,50 @@ class TestPost(api_base.FunctionalTest):
         self.assertEqual(201, resp.status_int)
         self.assertEqual(resp.json['driver'],
                          mock_image.get('magnum_driver'))
+
+    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
+    @mock.patch('magnum.api.attr_validator.validate_image', autospec=True)
+    def test_create_cluster_template_driver_validation_called(
+            self, mock_image_data, mock_get_driver):
+        fake_driver = mock.create_autospec(driver.Driver, instance=True)
+        mock_get_driver.return_value = fake_driver
+        mock_image_data.return_value = {'name': 'mock_name',
+                                        'os_distro': 'ubuntu'}
+        bdict = apiutils.cluster_template_post_data(
+            labels={'kube_tag': 'v1.31.0'})
+        bdict.pop('fixed_network', None)
+        bdict.pop('tags', None)
+        resp = self.post_json('/clustertemplates', bdict)
+        self.assertEqual(201, resp.status_int)
+        validate_mock = fake_driver.validate_cluster_template_create
+        validate_mock.assert_called_once()
+        _ctx, ct_arg = validate_mock.call_args.args
+        self.assertEqual({'kube_tag': 'v1.31.0'}, ct_arg.labels)
+        # Omitted optional fields must be safely readable as None
+        self.assertIsNone(ct_arg.fixed_network)
+        self.assertIsNone(ct_arg.tags)
+
+    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
+    @mock.patch('magnum.api.attr_validator.validate_image', autospec=True)
+    def test_create_cluster_template_driver_validation_rejected(
+            self, mock_image_data, mock_get_driver):
+        fake_driver = mock.create_autospec(driver.Driver, instance=True)
+        fake_driver.validate_cluster_template_create.side_effect = (
+            exception.InvalidParameterValue(
+                err='kube_tag label is required'))
+        mock_get_driver.return_value = fake_driver
+        mock_image_data.return_value = {'name': 'mock_name',
+                                        'os_distro': 'ubuntu'}
+        with mock.patch.object(
+                self.dbapi, 'create_cluster_template',
+                wraps=self.dbapi.create_cluster_template) as cc_mock:
+            bdict = apiutils.cluster_template_post_data()
+            resp = self.post_json(
+                '/clustertemplates', bdict, expect_errors=True)
+            self.assertEqual(400, resp.status_int)
+            self.assertIn('kube_tag label is required',
+                          resp.json['errors'][0]['detail'])
+            self.assertFalse(cc_mock.called)
 
 
 class TestDelete(api_base.FunctionalTest):
