@@ -17,6 +17,7 @@ import abc
 import importlib_metadata as metadata
 from oslo_config import cfg
 from oslo_log import log as logging
+from oslo_versionedobjects import base as ovo_base
 from stevedore import driver
 from stevedore import exception as stevedore_exception
 
@@ -122,18 +123,31 @@ class Driver(object, metaclass=abc.ABCMeta):
         :return: class
         """
 
-        definition_map = cls.get_drivers()
         cluster_type = (server_type, os, coe)
 
         # if driver_name is specified, use that
         if driver_name:
+            if driver_name in CONF.drivers.disabled_drivers:
+                raise exception.ClusterDriverNotSupported(
+                    driver_name=driver_name)
             try:
-                found = driver.DriverManager("magnum.drivers",
-                                             driver_name).driver()
-                return found
+                driver_cls = driver.DriverManager("magnum.drivers",
+                                                  driver_name).driver
             except stevedore_exception.NoMatches:
                 raise exception.ClusterDriverNotSupported(
                     driver_name=driver_name)
+            if (driver_cls.beta and
+                    driver_name not in CONF.drivers.enabled_beta_drivers):
+                LOG.info("Driver %s is beta "
+                         "and needs to be explicitly enabled with "
+                         "[drivers]/enabled_beta_drivers.", driver_name)
+                raise exception.ClusterTypeNotSupported(
+                    server_type=server_type,
+                    os=os,
+                    coe=coe)
+            return driver_cls()
+
+        definition_map = cls.get_drivers()
 
         if cluster_type not in definition_map:
             raise exception.ClusterTypeNotSupported(
@@ -159,11 +173,33 @@ class Driver(object, metaclass=abc.ABCMeta):
                                     driver_info['entry_point_name']).driver()
 
     @classmethod
+    def get_driver_for_cluster_template(cls, cluster_template):
+        """Return the driver instance for the given ClusterTemplate."""
+        driver_name = (
+            cluster_template.driver
+            if not isinstance(cluster_template, ovo_base.VersionedObject) or
+            cluster_template.obj_attr_is_set('driver')
+            else None
+        )
+        return cls.get_driver(cluster_template.server_type,
+                              cluster_template.cluster_distro,
+                              cluster_template.coe,
+                              driver_name)
+
+    @classmethod
     def get_driver_for_cluster(cls, context, cluster):
-        ct = cluster_template.ClusterTemplate.get_by_uuid(
-            context, cluster.cluster_template_id)
-        return cls.get_driver(ct.server_type, ct.cluster_distro, ct.coe,
-                              ct.driver)
+        if (isinstance(cluster, ovo_base.VersionedObject) and
+                cluster.obj_attr_is_set('cluster_template') and
+                cluster.cluster_template is not None and
+                (not cluster.obj_attr_is_set('cluster_template_id') or
+                 (cluster.cluster_template.obj_attr_is_set('uuid') and
+                  cluster.cluster_template.uuid ==
+                  cluster.cluster_template_id))):
+            ct = cluster.cluster_template
+        else:
+            ct = cluster_template.ClusterTemplate.get_by_uuid(
+                context, cluster.cluster_template_id)
+        return cls.get_driver_for_cluster_template(ct)
 
     def update_cluster_status(self, context, cluster, use_admin_ctx=False):
         """Update the cluster status based on underlying orchestration
@@ -218,6 +254,100 @@ class Driver(object, metaclass=abc.ABCMeta):
                        node_count, nodes_to_remove, nodegroup=None):
         raise NotImplementedError("Subclasses must implement "
                                   "'resize_cluster'.")
+
+    def validate_cluster_template_create(self, context, cluster_template):
+        """Validate a ClusterTemplate synchronously in magnum-api on create.
+
+        Drivers can override this method and raise a MagnumException
+        (such as InvalidParameterValue) to reject invalid requests with an
+        HTTP 4xx response before the template is persisted.
+
+        :param context: RequestContext for the API request.
+        :param cluster_template: Populated, unsaved ClusterTemplate object.
+        """
+        return None
+
+    def validate_cluster_template_update(self, context, cluster_template,
+                                         changed_fields):
+        """Validate a ClusterTemplate synchronously in magnum-api on update.
+
+        :param context: RequestContext for the API request.
+        :param cluster_template: ClusterTemplate object with patched values
+                                 applied, not yet saved.
+        :param changed_fields: Set of field names modified by the PATCH.
+        """
+        return None
+
+    def validate_cluster_create(self, context, cluster,
+                                master_count=None, node_count=None):
+        """Validate a Cluster synchronously in magnum-api on create.
+
+        :param context: RequestContext for the API request.
+        :param cluster: Populated, unsaved Cluster object with
+                        cluster.cluster_template loaded and inherited
+                        template defaults/labels resolved.
+        :param master_count: Requested initial control-plane node count.
+        :param node_count: Requested initial default worker node count.
+        """
+        return None
+
+    def validate_cluster_update(self, context, cluster, changed_fields,
+                                node_count=None):
+        """Validate a Cluster synchronously in magnum-api on update.
+
+        :param context: RequestContext for the API request.
+        :param cluster: Cloned Cluster object reflecting the proposed patched
+                        attributes.
+        :param changed_fields: Set of field names modified by the PATCH.
+        :param node_count: Proposed target default worker node count.
+        """
+        return None
+
+    def validate_cluster_resize(self, context, cluster, node_count,
+                                nodes_to_remove, nodegroup):
+        """Validate a Cluster resize request synchronously in magnum-api.
+
+        :param context: RequestContext for the API request.
+        :param cluster: Existing Cluster object.
+        :param node_count: Requested target node count for the nodegroup.
+        :param nodes_to_remove: List of instance IDs requested for removal.
+        :param nodegroup: Target NodeGroup object being resized.
+        """
+        return None
+
+    def validate_cluster_upgrade(self, context, cluster, cluster_template,
+                                 max_batch_size, nodegroup):
+        """Validate a Cluster upgrade request synchronously in magnum-api.
+
+        :param context: RequestContext for the API request.
+        :param cluster: Existing Cluster object.
+        :param cluster_template: Target ClusterTemplate object for the upgrade.
+        :param max_batch_size: Requested max_batch_size (or None).
+        :param nodegroup: Target NodeGroup object being upgraded.
+        """
+        return None
+
+    def validate_nodegroup_create(self, context, cluster, nodegroup):
+        """Validate a NodeGroup synchronously in magnum-api on create.
+
+        :param context: RequestContext for the API request.
+        :param cluster: Parent Cluster object.
+        :param nodegroup: Populated, unsaved NodeGroup object with inherited
+                          cluster defaults/labels resolved.
+        """
+        return None
+
+    def validate_nodegroup_update(self, context, cluster, nodegroup,
+                                  changed_fields):
+        """Validate a NodeGroup synchronously in magnum-api on update.
+
+        :param context: RequestContext for the API request.
+        :param cluster: Parent Cluster object.
+        :param nodegroup: NodeGroup object with patched values applied, not
+                          yet persisted.
+        :param changed_fields: Set of field names modified by the PATCH.
+        """
+        return None
 
     @abc.abstractmethod
     def create_federation(self, context, federation):
