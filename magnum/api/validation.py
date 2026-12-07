@@ -15,9 +15,11 @@
 
 import decorator
 
-import pecan
-
 from keystoneauth1 import exceptions as ka_exception
+from oslo_log import log as logging
+from oslo_versionedobjects import base as ovo_base
+from oslo_versionedobjects import fields as ovo_fields
+import pecan
 
 from magnum.api import utils as api_utils
 from magnum.common import clients
@@ -28,6 +30,11 @@ from magnum.i18n import _
 from magnum import objects
 
 CONF = magnum.conf.CONF
+LOG = logging.getLogger(__name__)
+
+_MISSING_DRIVER_EXCEPTIONS = (
+    exception.ClusterTypeNotSupported,
+)
 
 cluster_update_allowed_properties = set(['node_count', 'health_status',
                                          'health_status_reason'])
@@ -54,10 +61,7 @@ def enforce_cluster_type_supported():
         cluster = args[1]
         cluster_template = objects.ClusterTemplate.get(
             pecan.request.context, cluster.cluster_template_id)
-        cluster_type = (cluster_template.server_type,
-                        cluster_template.cluster_distro,
-                        cluster_template.coe)
-        driver.Driver.get_driver(*cluster_type)
+        driver.Driver.get_driver_for_cluster_template(cluster_template)
         return func(*args, **kwargs)
 
     return wrapper
@@ -85,6 +89,72 @@ def enforce_driver_supported():
         return func(*args, **kwargs)
 
     return wrapper
+
+
+def _get_object_uuid(obj):
+    if isinstance(obj, ovo_base.VersionedObject):
+        return obj.uuid if obj.obj_attr_is_set('uuid') else None
+    return getattr(obj, 'uuid', None)
+
+
+def prepare_object_for_validation(obj):
+    """Return a clone of an unsaved VersionedObject with defaults populated.
+
+    Unsaved oslo_versionedobjects leave omitted optional fields unset, which
+    raises NotImplementedError or ObjectError on attribute access. Cloning and
+    populating unset fields to their defaults or None lets driver validation
+    hooks read attributes safely without mutating the object persisted to the
+    database or sent over RPC. Non-nullable fields without defaults (such as
+    ``id`` on unsaved objects) remain unset.
+    """
+    clone = obj.obj_clone()
+    populated = []
+    for name, field in clone.fields.items():
+        if clone.obj_attr_is_set(name) or name == 'cluster_template':
+            continue
+        if field.default is not ovo_fields.UnspecifiedDefault:
+            setattr(clone, name, field.default)
+            populated.append(name)
+        elif field.nullable:
+            setattr(clone, name, None)
+            populated.append(name)
+    if populated:
+        clone.obj_reset_changes(populated)
+    return clone
+
+
+def get_driver_for_cluster_template(cluster_template, ignore_missing=False):
+    """Resolve the driver for a ClusterTemplate.
+
+    When ignore_missing is True and no matching driver is loaded or enabled,
+    log a warning and return None so operations on legacy resources are not
+    blocked.
+    """
+    try:
+        return driver.Driver.get_driver_for_cluster_template(cluster_template)
+    except _MISSING_DRIVER_EXCEPTIONS as exc:
+        if not ignore_missing:
+            raise
+        LOG.warning("Skipping driver validation for cluster template %s: %s",
+                    _get_object_uuid(cluster_template), exc)
+        return None
+
+
+def get_driver_for_cluster(context, cluster, ignore_missing=False):
+    """Resolve the driver for a Cluster.
+
+    When ignore_missing is True and no matching driver is loaded or enabled,
+    log a warning and return None so operations on legacy resources are not
+    blocked.
+    """
+    try:
+        return driver.Driver.get_driver_for_cluster(context, cluster)
+    except _MISSING_DRIVER_EXCEPTIONS as exc:
+        if not ignore_missing:
+            raise
+        LOG.warning("Skipping driver validation for cluster %s: %s",
+                    _get_object_uuid(cluster), exc)
+        return None
 
 
 def enforce_cluster_volume_storage_size():
