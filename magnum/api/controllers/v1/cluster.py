@@ -19,6 +19,7 @@ from oslo_log import log as logging
 from oslo_utils import strutils
 from oslo_utils import timeutils
 import pecan
+from pycadf import cadftaxonomy as taxonomy
 import warnings
 import wsme
 from wsme import types as wtypes
@@ -37,6 +38,7 @@ from magnum.common import clients
 from magnum.common import exception
 from magnum.common import name_generator
 from magnum.common import policy
+from magnum.conductor import utils as conductor_utils
 import magnum.conf
 from magnum.i18n import _
 from magnum import objects
@@ -673,7 +675,11 @@ class ClustersController(base.Controller):
         """
         (cluster, node_count,
          health_status,
-         health_status_reason) = self._patch(cluster_ident, patch)
+         health_status_reason, delta) = self._patch(cluster_ident, patch)
+        # NOTE: A rename only touches the Magnum database and is already
+        # saved by _patch, so there is no need to involve the conductor.
+        if delta == {'name'}:
+            return ClusterID(cluster.uuid)
         pecan.request.rpcapi.cluster_update_async(cluster, node_count,
                                                   health_status,
                                                   health_status_reason,
@@ -756,7 +762,14 @@ class ClustersController(base.Controller):
         attr_validator.validate_flavor_root_volume_size(
             cli, new_cluster.master_flavor_id, boot_volume_size)
 
-        validation.validate_cluster_properties(delta)
+        if pecan.request.version.minor >= 15:
+            validation.validate_cluster_properties(
+                delta, validation.cluster_rename_allowed_properties)
+        else:
+            validation.validate_cluster_properties(delta)
+
+        if 'name' in delta:
+            self._rename(context, cluster, new_cluster.name, delta)
 
         node_count, changed_fields = self._resolve_patch_node_count(
             cluster, new_cluster, patch, delta)
@@ -765,7 +778,8 @@ class ClustersController(base.Controller):
             context, cluster, new_cluster, changed_fields, node_count)
 
         return (cluster, node_count,
-                new_cluster.health_status, new_cluster.health_status_reason)
+                new_cluster.health_status, new_cluster.health_status_reason,
+                delta)
 
     @expose.expose(None, types.uuid_or_name, status_code=204)
     def delete(self, cluster_ident):
