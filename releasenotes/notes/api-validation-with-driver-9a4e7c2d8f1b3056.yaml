@@ -1,0 +1,21 @@
+---
+features:
+  - |
+    Added synchronous API-level driver validation hooks on
+    ``magnum.drivers.common.driver.Driver`` for cluster templates
+    (``validate_cluster_template_create``,
+    ``validate_cluster_template_update``), clusters
+    (``validate_cluster_create``, ``validate_cluster_update``,
+    ``validate_cluster_resize``, ``validate_cluster_upgrade``), and node groups
+    (``validate_nodegroup_create``, ``validate_nodegroup_update``).
+    ``magnum-api`` invokes these hooks before persisting changes or dispatching
+    asynchronous conductor RPCs so drivers can reject invalid requests
+    immediately with HTTP 4xx errors. All base hooks default to no-ops for
+    backwards compatibility.
+fixes:
+  - |
+    Updated ``enforce_cluster_type_supported`` and
+    ``enforce_cluster_master_size_supported`` to honor
+    ``cluster_template.driver`` when resolving the cluster driver, and enforced
+    ``[drivers]/disabled_drivers`` and ``[drivers]/enabled_beta_drivers`` when
+    loading a driver explicitly by name.

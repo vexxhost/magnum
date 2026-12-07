@@ -686,3 +686,106 @@ class TestValidation(base.BaseTestCase):
         quota.project_id = 'nonexistent-project-id'
 
         self.assertRaises(exception.ProjectNotFound, test, self, quota)
+
+    @mock.patch(
+        'magnum.drivers.common.driver.Driver.get_driver', autospec=True)
+    @mock.patch('pecan.request', autospec=pecan.Request)
+    @mock.patch('magnum.objects.ClusterTemplate.get', autospec=True)
+    def test_enforce_cluster_type_supported_passes_driver(
+            self, mock_ct_get, mock_pecan_request, mock_get_driver):
+        mock_pecan_request.context = mock.Mock()
+        ct = obj_utils.get_test_cluster_template(
+            mock_pecan_request.context, uuid='ct-uuid',
+            coe='kubernetes', cluster_distro='ubuntu', server_type='vm',
+            driver='custom_driver')
+        mock_ct_get.return_value = ct
+        mock_get_driver.return_value = mock.MagicMock()
+
+        @v.enforce_cluster_type_supported()
+        def test(self, cluster):
+            pass
+
+        cluster = mock.MagicMock(cluster_template_id='ct-uuid')
+        test(self, cluster)
+
+        mock_get_driver.assert_called_once_with(
+            'vm', 'ubuntu', 'kubernetes', 'custom_driver')
+
+    @mock.patch(
+        'magnum.drivers.common.driver.Driver.get_driver', autospec=True)
+    @mock.patch('pecan.request', autospec=pecan.Request)
+    @mock.patch('magnum.objects.ClusterTemplate.get', autospec=True)
+    def test_enforce_cluster_master_size_supported_passes_driver(
+            self, mock_ct_get, mock_pecan_request, mock_get_driver):
+        mock_pecan_request.context = mock.Mock()
+        ct = obj_utils.get_test_cluster_template(
+            mock_pecan_request.context, uuid='ct-uuid',
+            coe='kubernetes', cluster_distro='ubuntu', server_type='vm',
+            driver='custom_driver')
+        mock_ct_get.return_value = ct
+        fake_driver = mock.MagicMock()
+        mock_get_driver.return_value = fake_driver
+
+        @v.enforce_cluster_master_size_supported()
+        def test(self, cluster):
+            pass
+
+        cluster = mock.MagicMock(cluster_template_id='ct-uuid', master_count=3)
+        test(self, cluster)
+
+        mock_get_driver.assert_called_once_with(
+            'vm', 'ubuntu', 'kubernetes', 'custom_driver')
+        fake_driver.validate_master_size.assert_called_once_with(3)
+
+    @mock.patch(
+        'magnum.drivers.common.driver.Driver.get_driver_for_cluster_template',
+        autospec=True)
+    def test_get_driver_for_cluster_template_ignore_missing(
+            self, mock_get_driver):
+        ctx = mock.Mock()
+        # Real VersionedObject without uuid set exercises _get_object_uuid
+        ct = objects.ClusterTemplate(
+            ctx, server_type='vm', cluster_distro='ubuntu', coe='kubernetes')
+        mock_get_driver.side_effect = exception.ClusterDriverNotSupported(
+            driver_name='missing')
+
+        self.assertIsNone(
+            v.get_driver_for_cluster_template(ct, ignore_missing=True))
+        self.assertRaises(
+            exception.ClusterDriverNotSupported,
+            v.get_driver_for_cluster_template, ct, ignore_missing=False)
+
+        mock_get_driver.side_effect = exception.ClusterTypeBetaNotEnabled(
+            server_type='vm', os='ubuntu', coe='kubernetes',
+            driver_name='beta_drv')
+        self.assertIsNone(
+            v.get_driver_for_cluster_template(ct, ignore_missing=True))
+
+    @mock.patch(
+        'magnum.drivers.common.driver.Driver.get_driver_for_cluster',
+        autospec=True)
+    def test_get_driver_for_cluster_ignore_missing(self, mock_get_driver):
+        ctx = mock.Mock()
+        # Real VersionedObject without uuid set exercises _get_object_uuid
+        cluster = objects.Cluster(ctx, name='test-cluster')
+        mock_get_driver.side_effect = exception.ClusterTypeNotSupported(
+            server_type='vm', os='ubuntu', coe='kubernetes',
+            supported_cluster_types='none')
+
+        self.assertIsNone(
+            v.get_driver_for_cluster(ctx, cluster, ignore_missing=True))
+        self.assertRaises(
+            exception.ClusterTypeNotSupported,
+            v.get_driver_for_cluster, ctx, cluster, ignore_missing=False)
+
+    def test_prepare_object_for_validation_populates_unset_fields(self):
+        ctx = mock.Mock()
+        ct = objects.ClusterTemplate(
+            ctx, coe='kubernetes', image_id='img', name='tpl')
+        prepared = v.prepare_object_for_validation(ct)
+        self.assertIsNone(prepared.flavor_id)
+        self.assertIsNone(prepared.driver)
+        self.assertTrue(prepared.floating_ip_enabled)
+        self.assertFalse(prepared.public)
+        self.assertFalse(ct.obj_attr_is_set('flavor_id'))
+        self.assertEqual(ct.obj_what_changed(), prepared.obj_what_changed())
