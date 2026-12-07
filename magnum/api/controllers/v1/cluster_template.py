@@ -415,11 +415,8 @@ class ClusterTemplatesController(base.Controller):
                                   do_raise=False):
                 raise exception.ClusterTemplatePublishDenied()
 
-        if (cluster_template.docker_storage_driver in ('devicemapper',
-                                                       'overlay')):
-            warnings.warn(self._devicemapper_overlay_deprecation_note,
-                          DeprecationWarning)
-            LOG.warning(self._devicemapper_overlay_deprecation_note)
+        # explicitly define labels as empty dict if not defined
+        cluster_template_dict.setdefault("labels", {})
 
         # NOTE(yuywz): We will generate a random human-readable name for
         # cluster_template if the name is not specified by user.
@@ -429,6 +426,18 @@ class ClusterTemplatesController(base.Controller):
 
         new_cluster_template = objects.ClusterTemplate(context,
                                                        **cluster_template_dict)
+        cluster_driver = validation.get_driver_for_cluster_template(
+            new_cluster_template)
+        cluster_driver.validate_cluster_template_create(
+            context,
+            validation.prepare_object_for_validation(new_cluster_template))
+
+        if (cluster_template.docker_storage_driver in ('devicemapper',
+                                                       'overlay')):
+            warnings.warn(self._devicemapper_overlay_deprecation_note,
+                          DeprecationWarning)
+            LOG.warning(self._devicemapper_overlay_deprecation_note)
+
         new_cluster_template.create()
         # Set the HTTP Location Header
         pecan.response.location = link.build_url('clustertemplates',
@@ -487,6 +496,15 @@ class ClusterTemplatesController(base.Controller):
                 patch_val = None
             if cluster_template[field] != patch_val:
                 cluster_template[field] = patch_val
+
+        changed_fields = cluster_template.obj_what_changed()
+        ignore_missing = not bool(
+            changed_fields & {'server_type', 'cluster_distro', 'coe'})
+        cluster_driver = validation.get_driver_for_cluster_template(
+            cluster_template, ignore_missing=ignore_missing)
+        if cluster_driver is not None:
+            cluster_driver.validate_cluster_template_update(
+                context, cluster_template.obj_clone(), changed_fields)
 
         if (cluster_template.docker_storage_driver in ('devicemapper',
                                                        'overlay')):
