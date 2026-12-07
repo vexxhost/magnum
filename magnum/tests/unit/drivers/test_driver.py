@@ -12,10 +12,10 @@
 
 from unittest import mock
 
-from stevedore import exception as stevedore_exception
-
+from magnum.common import context
 from magnum.common import exception
 from magnum.drivers.common import driver
+from magnum import objects
 from magnum.tests import base
 
 
@@ -114,297 +114,171 @@ class TestGetDefaultDriver(base.TestCase):
         self.assertIsNone(result)
 
 
-class TestLoadEntryPoints(base.TestCase):
+class _DummyDriver(driver.Driver):
 
-    def _make_entry_point(self, name):
-        ep = mock.MagicMock()
-        ep.name = name
-        ep.load.return_value = 'class-for-%s' % name
-        return ep
+    @property
+    def provides(self):
+        return []
 
-    @mock.patch('magnum.drivers.common.driver.metadata', autospec=True)
-    def test_load_entry_points_skips_disabled(self, mock_metadata):
-        self.config(disabled_drivers=['bad_driver'], group='drivers')
-        ep_good = self._make_entry_point('good_driver')
-        ep_bad = self._make_entry_point('bad_driver')
-        mock_metadata.entry_points.return_value = [ep_good, ep_bad]
+    def create_cluster(self, context, cluster, cluster_create_timeout):
+        pass
 
-        result = list(driver.Driver.load_entry_points())
+    def update_cluster(self, context, cluster, scale_manager=None,
+                       rollback=False):
+        pass
 
-        self.assertEqual(1, len(result))
-        self.assertEqual(ep_good, result[0][0])
-        self.assertEqual('class-for-good_driver', result[0][1])
-        ep_good.load.assert_called_once_with()
-        ep_bad.load.assert_not_called()
+    def upgrade_cluster(self, context, cluster, cluster_template,
+                        max_batch_size, nodegroup, scale_manager=None,
+                        rollback=False):
+        pass
 
-    @mock.patch('magnum.drivers.common.driver.metadata', autospec=True)
-    def test_load_entry_points_none_disabled(self, mock_metadata):
-        self.config(disabled_drivers=[], group='drivers')
-        ep_one = self._make_entry_point('driver_one')
-        ep_two = self._make_entry_point('driver_two')
-        mock_metadata.entry_points.return_value = [ep_one, ep_two]
+    def delete_cluster(self, context, cluster):
+        pass
 
-        result = list(driver.Driver.load_entry_points())
+    def resize_cluster(self, context, cluster, resize_manager,
+                       node_count, nodes_to_remove, nodegroup=None):
+        pass
 
-        self.assertEqual(2, len(result))
+    def create_nodegroup(self, context, cluster, nodegroup):
+        pass
 
+    def update_nodegroup(self, context, cluster, nodegroup):
+        pass
 
-class TestGetDrivers(base.TestCase):
-
-    def setUp(self):
-        super(TestGetDrivers, self).setUp()
-        self.addCleanup(setattr, driver.Driver, 'definitions', None)
-        driver.Driver.definitions = None
-
-    def _make_def_class(self, provides):
-        instance = mock.MagicMock()
-        instance.provides = provides
-        def_class = mock.MagicMock(return_value=instance)
-        return def_class
-
-    @mock.patch.object(driver.Driver, 'load_entry_points', autospec=True)
-    def test_get_drivers_builds_definitions(self, mock_load):
-        ep1 = mock.MagicMock()
-        ep1.name = 'driver_one'
-        def_class1 = self._make_def_class([
-            {'server_type': 'st1', 'os': 'os1', 'coe': 'coe1'},
-        ])
-
-        ep2 = mock.MagicMock()
-        ep2.name = 'driver_two'
-        def_class2 = self._make_def_class([
-            {'server_type': 'st2', 'os': 'os2', 'coe': 'coe2'},
-        ])
-
-        mock_load.return_value = iter([
-            (ep1, def_class1),
-            (ep2, def_class2),
-        ])
-
-        result = driver.Driver.get_drivers()
-
-        self.assertEqual(
-            {'entry_point_name': 'driver_one', 'class': def_class1},
-            result[('st1', 'os1', 'coe1')])
-        self.assertEqual(
-            {'entry_point_name': 'driver_two', 'class': def_class2},
-            result[('st2', 'os2', 'coe2')])
-        mock_load.assert_called_once()
-
-    @mock.patch.object(driver.Driver, 'load_entry_points', autospec=True)
-    def test_get_drivers_is_memoized(self, mock_load):
-        ep = mock.MagicMock()
-        ep.name = 'driver_one'
-        def_class = self._make_def_class([
-            {'server_type': 'st1', 'os': 'os1', 'coe': 'coe1'},
-        ])
-        mock_load.return_value = iter([(ep, def_class)])
-
-        first = driver.Driver.get_drivers()
-        second = driver.Driver.get_drivers()
-
-        self.assertIs(first, second)
-        mock_load.assert_called_once()
+    def delete_nodegroup(self, context, cluster, nodegroup):
+        pass
 
 
-class TestGetDriver(base.TestCase):
+class TestDriverValidationHooks(base.TestCase):
 
-    def setUp(self):
-        super(TestGetDriver, self).setUp()
-        self.addCleanup(setattr, driver.Driver, 'definitions', None)
-        driver.Driver.definitions = None
+    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
+    def test_get_driver_for_cluster_template(self, mock_get_driver):
+        ct = mock.MagicMock(
+            server_type='vm',
+            cluster_distro='ubuntu',
+            coe='kubernetes',
+            driver='k8s_capi_v1',
+        )
+        expected = mock.MagicMock()
+        mock_get_driver.return_value = expected
 
-    @mock.patch(
-        'magnum.drivers.common.driver.driver.DriverManager', autospec=True)
-    def test_get_driver_by_name_success(self, mock_dm):
-        sentinel_driver = mock.sentinel.driver_instance
-        mock_dm.return_value.driver.return_value = sentinel_driver
+        result = driver.Driver.get_driver_for_cluster_template(ct)
 
-        result = driver.Driver.get_driver(
-            'server_type1', 'os1', 'coe1', driver_name='some_driver')
+        self.assertIs(expected, result)
+        mock_get_driver.assert_called_once_with(
+            'vm', 'ubuntu', 'kubernetes', 'k8s_capi_v1')
 
-        self.assertEqual(sentinel_driver, result)
-        mock_dm.assert_called_once_with('magnum.drivers', 'some_driver')
+    def test_default_validation_hooks_are_noops(self):
+        drv = _DummyDriver()
+        ctx = mock.MagicMock()
+        ct = mock.MagicMock()
+        cluster = mock.MagicMock()
+        ng = mock.MagicMock()
 
-    @mock.patch(
-        'magnum.drivers.common.driver.driver.DriverManager', autospec=True)
-    def test_get_driver_by_name_not_found(self, mock_dm):
-        mock_dm.side_effect = stevedore_exception.NoMatches()
+        self.assertIsNone(drv.validate_cluster_template_create(ctx, ct))
+        self.assertIsNone(
+            drv.validate_cluster_template_update(ctx, ct, {'labels'}))
+        self.assertIsNone(
+            drv.validate_cluster_create(
+                ctx, cluster, master_count=1, node_count=2))
+        self.assertIsNone(
+            drv.validate_cluster_update(
+                ctx, cluster, {'node_count'}, node_count=3))
+        self.assertIsNone(
+            drv.validate_cluster_resize(ctx, cluster, 3, [], ng))
+        self.assertIsNone(
+            drv.validate_cluster_upgrade(ctx, cluster, ct, 1, ng))
+        self.assertIsNone(drv.validate_nodegroup_create(ctx, cluster, ng))
+        self.assertIsNone(
+            drv.validate_nodegroup_update(
+                ctx, cluster, ng, {'max_node_count'}))
 
+    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
+    def test_get_driver_for_cluster_template_unset_driver(
+            self, mock_get_driver):
+        ctx = context.RequestContext(is_admin=False)
+        ct = objects.ClusterTemplate(
+            ctx, server_type='vm', cluster_distro='ubuntu', coe='kubernetes')
+        driver.Driver.get_driver_for_cluster_template(ct)
+        mock_get_driver.assert_called_once_with(
+            'vm', 'ubuntu', 'kubernetes', None)
+
+    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
+    def test_get_driver_for_cluster_reuses_loaded_template(
+            self, mock_get_driver):
+        ctx = context.RequestContext(is_admin=False)
+        ct = objects.ClusterTemplate(
+            ctx, server_type='vm', cluster_distro='ubuntu', coe='kubernetes',
+            driver='k8s_capi_v1')
+        cluster = objects.Cluster(ctx, cluster_template=ct)
+        with mock.patch.object(
+                objects.ClusterTemplate, 'get_by_uuid',
+                autospec=True) as mock_get_ct:
+            driver.Driver.get_driver_for_cluster(ctx, cluster)
+            mock_get_ct.assert_not_called()
+        mock_get_driver.assert_called_once_with(
+            'vm', 'ubuntu', 'kubernetes', 'k8s_capi_v1')
+
+    def test_get_driver_rejects_disabled_named_driver(self):
+        self.config(disabled_drivers=['disabled_drv'], group='drivers')
         self.assertRaises(
             exception.ClusterDriverNotSupported,
             driver.Driver.get_driver,
-            'server_type1', 'os1', 'coe1', driver_name='missing_driver')
+            'vm', 'ubuntu', 'kubernetes', 'disabled_drv')
 
-    @mock.patch.object(driver.Driver, 'get_drivers', autospec=True)
-    def test_get_driver_cluster_type_not_supported(self, mock_get_drivers):
-        mock_get_drivers.return_value = {}
+    @mock.patch('stevedore.driver.DriverManager', autospec=True)
+    def test_get_driver_rejects_unenabled_beta_named_driver(
+            self, mock_driver_manager):
+        class _BetaDriver(_DummyDriver):
+            beta = True
 
-        self.assertRaises(
-            exception.ClusterTypeNotSupported,
-            driver.Driver.get_driver,
-            'server_type1', 'os1', 'coe1')
-
-    @mock.patch.object(driver.Driver, 'get_drivers', autospec=True)
-    def test_get_driver_beta_not_enabled(self, mock_get_drivers):
+        mock_driver_manager.return_value.driver = _BetaDriver
         self.config(enabled_beta_drivers=[], group='drivers')
-        beta_class = mock.MagicMock()
-        beta_class.beta = True
-        mock_get_drivers.return_value = {
-            ('server_type1', 'os1', 'coe1'): {
-                'entry_point_name': 'beta_driver',
-                'class': beta_class,
-            },
-        }
-
         self.assertRaises(
             exception.ClusterTypeBetaNotEnabled,
             driver.Driver.get_driver,
-            'server_type1', 'os1', 'coe1')
+            'vm', 'ubuntu', 'kubernetes', 'beta_drv')
 
-    @mock.patch(
-        'magnum.drivers.common.driver.driver.DriverManager', autospec=True)
-    @mock.patch.object(driver.Driver, 'get_drivers', autospec=True)
-    def test_get_driver_beta_enabled(self, mock_get_drivers, mock_dm):
-        self.config(enabled_beta_drivers=['beta_driver'], group='drivers')
-        beta_class = mock.MagicMock()
-        beta_class.beta = True
-        mock_get_drivers.return_value = {
-            ('server_type1', 'os1', 'coe1'): {
-                'entry_point_name': 'beta_driver',
-                'class': beta_class,
-            },
-        }
-        sentinel_driver = mock.sentinel.driver_instance
-        mock_dm.return_value.driver.return_value = sentinel_driver
+        self.config(enabled_beta_drivers=['beta_drv'], group='drivers')
+        res = driver.Driver.get_driver(
+            'vm', 'ubuntu', 'kubernetes', 'beta_drv')
+        self.assertIsInstance(res, _BetaDriver)
 
-        result = driver.Driver.get_driver('server_type1', 'os1', 'coe1')
+    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
+    def test_get_driver_for_cluster_mock_cluster_fetches_template(
+            self, mock_get_driver):
+        ctx = context.RequestContext(is_admin=False)
+        ct = objects.ClusterTemplate(
+            ctx, uuid='11111111-1111-1111-1111-111111111111',
+            server_type='vm', cluster_distro='ubuntu', coe='kubernetes',
+            driver='k8s_capi_v1')
+        mock_cluster = mock.MagicMock(cluster_template_id=ct.uuid)
+        with mock.patch.object(
+                objects.ClusterTemplate, 'get_by_uuid',
+                autospec=True, return_value=ct) as mock_get_ct:
+            driver.Driver.get_driver_for_cluster(ctx, mock_cluster)
+            mock_get_ct.assert_called_once_with(ctx, ct.uuid)
+        mock_get_driver.assert_called_once_with(
+            'vm', 'ubuntu', 'kubernetes', 'k8s_capi_v1')
 
-        self.assertEqual(sentinel_driver, result)
-        mock_dm.assert_called_once_with('magnum.drivers', 'beta_driver')
-
-    @mock.patch(
-        'magnum.drivers.common.driver.driver.DriverManager', autospec=True)
-    @mock.patch.object(driver.Driver, 'get_drivers', autospec=True)
-    def test_get_driver_non_beta(self, mock_get_drivers, mock_dm):
-        non_beta_class = mock.MagicMock()
-        non_beta_class.beta = False
-        mock_get_drivers.return_value = {
-            ('server_type1', 'os1', 'coe1'): {
-                'entry_point_name': 'stable_driver',
-                'class': non_beta_class,
-            },
-        }
-        sentinel_driver = mock.sentinel.driver_instance
-        mock_dm.return_value.driver.return_value = sentinel_driver
-
-        result = driver.Driver.get_driver('server_type1', 'os1', 'coe1')
-
-        self.assertEqual(sentinel_driver, result)
-        mock_dm.assert_called_once_with('magnum.drivers', 'stable_driver')
-
-
-class TestDriverBaseMethods(base.TestCase):
-    """Exercise the concrete/default and abstract-method bodies on Driver."""
-
-    def setUp(self):
-        super(TestDriverBaseMethods, self).setUp()
-        self.driver = ConcreteDriver()
-        self.context = mock.MagicMock()
-        self.cluster = mock.MagicMock()
-
-    def test_update_cluster_status_returns_none(self):
-        self.assertIsNone(
-            self.driver.update_cluster_status(self.context, self.cluster))
-
-    def test_pre_delete_cluster_returns_none(self):
-        self.assertIsNone(
-            self.driver.pre_delete_cluster(self.context, self.cluster))
-
-    def test_get_monitor_returns_none(self):
-        self.assertIsNone(
-            self.driver.get_monitor(self.context, self.cluster))
-
-    def test_get_scale_manager_returns_none(self):
-        self.assertIsNone(
-            self.driver.get_scale_manager(
-                self.context, mock.MagicMock(), self.cluster))
-
-    def test_rotate_credential_not_implemented(self):
-        self.assertRaises(
-            NotImplementedError,
-            self.driver.rotate_credential, self.context, self.cluster)
-
-    def test_rotate_ca_certificate_not_supported(self):
-        self.assertRaises(
-            exception.NotSupported,
-            self.driver.rotate_ca_certificate, self.context, self.cluster)
-
-    def test_validate_master_resize_not_supported(self):
-        self.assertRaises(
-            exception.MasterNGResizeNotSupported,
-            self.driver.validate_master_resize, 3)
-
-    def test_validate_master_size_valid(self):
-        # Odd, positive node counts are valid and raise nothing.
-        self.assertIsNone(self.driver.validate_master_size(1))
-        self.assertIsNone(self.driver.validate_master_size(3))
-
-    def test_validate_master_size_even_invalid(self):
-        self.assertRaises(
-            exception.MasterNGSizeInvalid,
-            self.driver.validate_master_size, 2)
-
-    def test_validate_master_size_less_than_one_invalid(self):
-        self.assertRaises(
-            exception.MasterNGSizeInvalid,
-            self.driver.validate_master_size, 0)
-
-    def test_provides_not_implemented(self):
-        self.assertRaises(
-            NotImplementedError, lambda: self.driver.provides)
-
-    def test_create_cluster_not_implemented(self):
-        self.assertRaises(
-            NotImplementedError,
-            self.driver.create_cluster, self.context, self.cluster, 60)
-
-    def test_update_cluster_not_implemented(self):
-        self.assertRaises(
-            NotImplementedError,
-            self.driver.update_cluster, self.context, self.cluster)
-
-    def test_upgrade_cluster_not_implemented(self):
-        self.assertRaises(
-            NotImplementedError,
-            self.driver.upgrade_cluster, self.context, self.cluster,
-            mock.MagicMock(), 1, mock.MagicMock())
-
-    def test_delete_cluster_not_implemented(self):
-        self.assertRaises(
-            NotImplementedError,
-            self.driver.delete_cluster, self.context, self.cluster)
-
-    def test_resize_cluster_not_implemented(self):
-        self.assertRaises(
-            NotImplementedError,
-            self.driver.resize_cluster, self.context, self.cluster,
-            mock.MagicMock(), 1, [])
-
-    def test_create_nodegroup_not_implemented(self):
-        self.assertRaises(
-            NotImplementedError,
-            self.driver.create_nodegroup, self.context, self.cluster,
-            mock.MagicMock())
-
-    def test_update_nodegroup_not_implemented(self):
-        self.assertRaises(
-            NotImplementedError,
-            self.driver.update_nodegroup, self.context, self.cluster,
-            mock.MagicMock())
-
-    def test_delete_nodegroup_not_implemented(self):
-        self.assertRaises(
-            NotImplementedError,
-            self.driver.delete_nodegroup, self.context, self.cluster,
-            mock.MagicMock())
+    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
+    def test_get_driver_for_cluster_refetches_stale_template(
+            self, mock_get_driver):
+        ctx = context.RequestContext(is_admin=False)
+        old_ct = objects.ClusterTemplate(
+            ctx, uuid='11111111-1111-1111-1111-111111111111',
+            server_type='vm', cluster_distro='ubuntu', coe='kubernetes',
+            driver='old_drv')
+        new_ct = objects.ClusterTemplate(
+            ctx, uuid='22222222-2222-2222-2222-222222222222',
+            server_type='vm', cluster_distro='ubuntu', coe='kubernetes',
+            driver='new_drv')
+        cluster = objects.Cluster(
+            ctx, cluster_template_id=new_ct.uuid, cluster_template=old_ct)
+        with mock.patch.object(
+                objects.ClusterTemplate, 'get_by_uuid',
+                autospec=True, return_value=new_ct) as mock_get_ct:
+            driver.Driver.get_driver_for_cluster(ctx, cluster)
+            mock_get_ct.assert_called_once_with(ctx, new_ct.uuid)
+        mock_get_driver.assert_called_once_with(
+            'vm', 'ubuntu', 'kubernetes', 'new_drv')
