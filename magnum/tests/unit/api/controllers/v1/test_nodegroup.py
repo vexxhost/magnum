@@ -21,8 +21,10 @@ from oslo_utils import uuidutils
 
 from magnum.api import attr_validator
 from magnum.api.controllers.v1 import nodegroup as api_nodegroup
+from magnum.common import exception
 from magnum.conductor import api as rpcapi
 import magnum.conf
+from magnum.drivers.common import driver
 from magnum import objects
 from magnum.tests import base
 from magnum.tests.unit.api import base as api_base
@@ -596,6 +598,39 @@ class TestPost(NodeGroupControllerTest):
         self.assertEqual(cluster.labels, ng.labels)
         self.assertEqual(cluster.labels, cluster_labels)
 
+    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
+    def test_create_ng_driver_validation_called(self, mock_get_driver):
+        fake_driver = mock.create_autospec(driver.Driver, instance=True)
+        mock_get_driver.return_value = fake_driver
+
+        ng_dict = apiutils.nodegroup_post_data(name='worker-pool')
+        ng_dict.pop('docker_volume_size', None)
+        response = self.post_json(self.url, ng_dict)
+        self.assertEqual(202, response.status_int)
+        fake_driver.validate_nodegroup_create.assert_called_once()
+        _ctx, cluster_arg, ng_arg = (
+            fake_driver.validate_nodegroup_create.call_args.args)
+        self.assertEqual(self.cluster.uuid, cluster_arg.uuid)
+        self.assertEqual('worker-pool', ng_arg.name)
+        # Omitted optional fields must be safely readable as None
+        self.assertIsNone(ng_arg.docker_volume_size)
+        self.assertIsNone(ng_arg.node_labels)
+        self.assertIsNone(ng_arg.node_taints)
+
+    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
+    def test_create_ng_driver_validation_rejected(self, mock_get_driver):
+        fake_driver = mock.create_autospec(driver.Driver, instance=True)
+        fake_driver.validate_nodegroup_create.side_effect = (
+            exception.InvalidParameterValue(err='flavor too small'))
+        mock_get_driver.return_value = fake_driver
+
+        ng_dict = apiutils.nodegroup_post_data(name='worker-pool')
+        response = self.post_json(self.url, ng_dict, expect_errors=True)
+        self.assertEqual(400, response.status_int)
+        self.assertIn('flavor too small',
+                      response.json['errors'][0]['detail'])
+        self.mock_ng_create.assert_not_called()
+
 
 class TestDelete(NodeGroupControllerTest):
 
@@ -903,6 +938,39 @@ class TestPatch(NodeGroupControllerTest):
                                      'op': 'replace'}], headers=headers,
                                    expect_errors=True)
         self.assertEqual(406, response.status_code)
+
+    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
+    def test_patch_ng_driver_validation_called(self, mock_get_driver):
+        fake_driver = mock.create_autospec(driver.Driver, instance=True)
+        mock_get_driver.return_value = fake_driver
+
+        response = self.patch_json(
+            self.url + self.nodegroup.uuid,
+            [{'path': '/max_node_count', 'value': 4, 'op': 'replace'}])
+        self.assertEqual(202, response.status_code)
+        fake_driver.validate_nodegroup_update.assert_called_once()
+        _ctx, cluster_arg, ng_arg, changed = (
+            fake_driver.validate_nodegroup_update.call_args.args)
+        self.assertEqual(self.cluster.uuid, cluster_arg.uuid)
+        self.assertEqual(4, ng_arg.max_node_count)
+        self.assertEqual({'max_node_count'}, changed)
+
+    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
+    def test_patch_ng_driver_validation_rejected(self, mock_get_driver):
+        fake_driver = mock.create_autospec(driver.Driver, instance=True)
+        fake_driver.validate_nodegroup_update.side_effect = (
+            exception.InvalidParameterValue(
+                err='max_node_count exceeds quota'))
+        mock_get_driver.return_value = fake_driver
+
+        response = self.patch_json(
+            self.url + self.nodegroup.uuid,
+            [{'path': '/max_node_count', 'value': 50, 'op': 'replace'}],
+            expect_errors=True)
+        self.assertEqual(400, response.status_code)
+        self.assertIn('max_node_count exceeds quota',
+                      response.json['errors'][0]['detail'])
+        self.mock_ng_update.assert_not_called()
 
 
 class TestNodeGroupPolicyEnforcement(NodeGroupControllerTest):
