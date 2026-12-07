@@ -365,3 +365,48 @@ class TestValidation(base.BaseTestCase):
             else:
                 self.assertRaises(exception.InvalidParameterValue,
                                   v.validate_cluster_properties, set([field]))
+
+    @mock.patch(
+        'magnum.drivers.common.driver.Driver.get_driver_for_cluster_template',
+        autospec=True)
+    def test_get_driver_for_cluster_template_ignore_missing(
+            self, mock_get_driver):
+        ctx = mock.Mock()
+        # Real VersionedObject without uuid set exercises _get_object_uuid
+        ct = objects.ClusterTemplate(
+            ctx, server_type='vm', cluster_distro='ubuntu', coe='kubernetes')
+        mock_get_driver.side_effect = exception.ClusterTypeNotSupported(
+            server_type='vm', os='ubuntu', coe='kubernetes')
+
+        self.assertIsNone(
+            v.get_driver_for_cluster_template(ct, ignore_missing=True))
+        self.assertRaises(
+            exception.ClusterTypeNotSupported,
+            v.get_driver_for_cluster_template, ct, ignore_missing=False)
+
+    @mock.patch(
+        'magnum.drivers.common.driver.Driver.get_driver_for_cluster',
+        autospec=True)
+    def test_get_driver_for_cluster_ignore_missing(self, mock_get_driver):
+        ctx = mock.Mock()
+        # Real VersionedObject without uuid set exercises _get_object_uuid
+        cluster = objects.Cluster(ctx, name='test-cluster')
+        mock_get_driver.side_effect = exception.ClusterTypeNotSupported(
+            server_type='vm', os='ubuntu', coe='kubernetes')
+
+        self.assertIsNone(
+            v.get_driver_for_cluster(ctx, cluster, ignore_missing=True))
+        self.assertRaises(
+            exception.ClusterTypeNotSupported,
+            v.get_driver_for_cluster, ctx, cluster, ignore_missing=False)
+
+    def test_prepare_object_for_validation_populates_unset_fields(self):
+        ctx = mock.Mock()
+        ct = objects.ClusterTemplate(
+            ctx, coe='kubernetes', image_id='img', name='tpl')
+        prepared = v.prepare_object_for_validation(ct)
+        self.assertIsNone(prepared.flavor_id)
+        self.assertTrue(prepared.floating_ip_enabled)
+        self.assertFalse(prepared.public)
+        self.assertFalse(ct.obj_attr_is_set('flavor_id'))
+        self.assertEqual(ct.obj_what_changed(), prepared.obj_what_changed())
