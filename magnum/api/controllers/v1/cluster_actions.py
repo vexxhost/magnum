@@ -18,6 +18,7 @@ from magnum.api.controllers import base
 from magnum.api.controllers.v1 import types
 from magnum.api import expose
 from magnum.api import utils as api_utils
+from magnum.api import validation
 from magnum.common import exception
 from magnum.common import policy
 from magnum import objects
@@ -130,6 +131,17 @@ class ActionsController(base.Controller):
                 nodegroup=nodegroup.name, min_nc=nodegroup.min_node_count,
                 max_nc=nodegroup.max_node_count)
 
+        cluster_driver = validation.get_driver_for_cluster(
+            context, cluster, ignore_missing=True)
+        if cluster_driver is not None:
+            nodes_to_remove = (
+                list(cluster_resize_req.nodes_to_remove)
+                if cluster_resize_req.nodes_to_remove is not None
+                else None
+            )
+            cluster_driver.validate_cluster_resize(
+                context, cluster.obj_clone(), cluster_resize_req.node_count,
+                nodes_to_remove, nodegroup.obj_clone())
         pecan.request.rpcapi.cluster_resize_async(
             cluster,
             cluster_resize_req.node_count,
@@ -183,9 +195,21 @@ class ActionsController(base.Controller):
                                    cluster.cluster_template.name)
                 raise exception.InvalidClusterTemplateForUpgrade(reason=reason)
 
+        max_batch_size = (
+            None if cluster_upgrade_req.max_batch_size == wtypes.Unset
+            else cluster_upgrade_req.max_batch_size
+        )
+
+        cluster_driver = validation.get_driver_for_cluster(
+            context, cluster, ignore_missing=True)
+        if cluster_driver is not None:
+            cluster_driver.validate_cluster_upgrade(
+                context, cluster.obj_clone(), new_cluster_template.obj_clone(),
+                max_batch_size, nodegroup.obj_clone())
+
         pecan.request.rpcapi.cluster_upgrade(
             cluster,
             new_cluster_template,
-            cluster_upgrade_req.max_batch_size,
+            max_batch_size,
             nodegroup)
         return ClusterID(cluster.uuid)
