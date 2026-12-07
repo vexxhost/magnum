@@ -24,6 +24,7 @@ from magnum.api.controllers.v1 import cluster as api_cluster
 from magnum.common import exception
 from magnum.conductor import api as rpcapi
 import magnum.conf
+from magnum.drivers.common import driver
 from magnum import objects
 from magnum.tests import base
 from magnum.tests.unit.api import base as api_base
@@ -593,6 +594,79 @@ class TestPatch(api_base.FunctionalTest):
         self.assertEqual('application/json', response.content_type)
         self.assertEqual(202, response.status_code)
 
+    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
+    def test_patch_cluster_driver_validation_called(self, mock_get_driver):
+        fake_driver = mock.create_autospec(driver.Driver, instance=True)
+        mock_get_driver.return_value = fake_driver
+
+        response = self.patch_json(
+            '/clusters/%s' % self.cluster_obj.uuid,
+            [{'path': '/node_count', 'value': 4, 'op': 'replace'},
+             {'path': '/health_status', 'value': 'HEALTHY', 'op': 'replace'}])
+        self.assertEqual(202, response.status_code)
+        fake_driver.validate_cluster_update.assert_called_once()
+        args, kwargs = fake_driver.validate_cluster_update.call_args
+        self.assertEqual('HEALTHY', args[1].health_status)
+        self.assertEqual({'node_count', 'health_status'}, args[2])
+        self.assertEqual(4, kwargs['node_count'])
+
+    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
+    def test_patch_cluster_driver_validation_rejected(self, mock_get_driver):
+        fake_driver = mock.create_autospec(driver.Driver, instance=True)
+        fake_driver.validate_cluster_update.side_effect = (
+            exception.InvalidParameterValue(err='exceeds server group quota'))
+        mock_get_driver.return_value = fake_driver
+
+        response = self.patch_json(
+            '/clusters/%s' % self.cluster_obj.uuid,
+            [{'path': '/node_count', 'value': 99, 'op': 'replace'}],
+            expect_errors=True)
+        self.assertEqual(400, response.status_int)
+        self.assertIn('exceeds server group quota',
+                      response.json['errors'][0]['detail'])
+        self.mock_cluster_update.assert_not_called()
+
+    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
+    def test_patch_cluster_zero_node_count_old_microversion_skips_driver(
+            self, mock_get_driver):
+        fake_driver = mock.create_autospec(driver.Driver, instance=True)
+        mock_get_driver.return_value = fake_driver
+
+        response = self.patch_json(
+            '/clusters/%s' % self.cluster_obj.uuid,
+            [{'path': '/node_count', 'value': 0, 'op': 'replace'}],
+            headers={'OpenStack-API-Version': 'container-infra 1.9',
+                     'X-Roles': 'member'},
+            expect_errors=True)
+        self.assertEqual(400, response.status_int)
+        fake_driver.validate_cluster_update.assert_not_called()
+
+    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
+    def test_patch_cluster_zero_node_count_new_microversion_calls_driver(
+            self, mock_get_driver):
+        fake_driver = mock.create_autospec(driver.Driver, instance=True)
+        mock_get_driver.return_value = fake_driver
+
+        response = self.patch_json(
+            '/clusters/%s' % self.cluster_obj.uuid,
+            [{'path': '/node_count', 'value': 0, 'op': 'replace'}],
+            headers={'OpenStack-API-Version': 'container-infra 1.10',
+                     'X-Roles': 'member'})
+        self.assertEqual(202, response.status_code)
+        fake_driver.validate_cluster_update.assert_called_once()
+        args, kwargs = fake_driver.validate_cluster_update.call_args
+        self.assertEqual({'node_count'}, args[2])
+        self.assertEqual(0, kwargs['node_count'])
+
+    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
+    def test_patch_cluster_skips_missing_driver(self, mock_get_driver):
+        mock_get_driver.side_effect = exception.ClusterDriverNotSupported(
+            driver_name='removed_driver')
+        response = self.patch_json(
+            '/clusters/%s' % self.cluster_obj.uuid,
+            [{'path': '/node_count', 'value': 4, 'op': 'replace'}])
+        self.assertEqual(202, response.status_code)
+
 
 class TestPost(api_base.FunctionalTest):
     def setUp(self):
@@ -1102,6 +1176,45 @@ class TestPost(api_base.FunctionalTest):
         self.assertEqual(202, response.status_int)
         cluster = self.mock_cluster_create.call_args.args[0]
         self.assertEqual(self.cluster_template.labels, cluster.labels)
+
+    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
+    def test_create_cluster_driver_validation_called(self, mock_get_driver):
+        fake_driver = mock.create_autospec(driver.Driver, instance=True)
+        mock_get_driver.return_value = fake_driver
+        bdict = apiutils.cluster_post_data(
+            master_count=3, node_count=2, labels={'kube_tag': 'v1.31.0'})
+        bdict.pop('discovery_url', None)
+        response = self.post_json('/clusters', bdict)
+        self.assertEqual(202, response.status_int)
+        validate_mock = fake_driver.validate_cluster_create
+        validate_mock.assert_called_once()
+        args, kwargs = validate_mock.call_args
+        self.assertEqual({'kube_tag': 'v1.31.0'}, args[1].labels)
+        self.assertEqual(self.cluster_template.uuid,
+                         args[1].cluster_template.uuid)
+        # Omitted optional fields must be safely readable as None
+        self.assertIsNone(args[1].discovery_url)
+        self.assertEqual(3, kwargs['master_count'])
+        self.assertEqual(2, kwargs['node_count'])
+        # RPC cluster object must remain untouched (no attached template)
+        rpc_cluster = self.mock_cluster_create.call_args.args[0]
+        self.assertIsNot(args[1], rpc_cluster)
+        self.assertFalse(rpc_cluster.obj_attr_is_set('cluster_template'))
+
+    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
+    def test_create_cluster_driver_validation_rejected(self, mock_get_driver):
+        fake_driver = mock.create_autospec(driver.Driver, instance=True)
+        fake_driver.validate_cluster_create.side_effect = (
+            exception.InvalidParameterValue(
+                err='kube_tag label is required'))
+        mock_get_driver.return_value = fake_driver
+        bdict = apiutils.cluster_post_data()
+        response = self.post_json('/clusters', bdict, expect_errors=True)
+        self.assertEqual('application/json', response.content_type)
+        self.assertEqual(400, response.status_int)
+        self.assertIn('kube_tag label is required',
+                      response.json['errors'][0]['detail'])
+        self.mock_cluster_create.assert_not_called()
 
 
 class TestDelete(api_base.FunctionalTest):
