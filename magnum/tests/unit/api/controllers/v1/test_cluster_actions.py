@@ -15,8 +15,10 @@ from unittest import mock
 from oslo_utils import uuidutils
 
 from magnum.common import context as magnum_context
+from magnum.common import exception
 from magnum.conductor import api as rpcapi
 import magnum.conf
+from magnum.drivers.common import driver
 from magnum.tests.unit.api import base as api_base
 from magnum.tests.unit.objects import utils as obj_utils
 
@@ -159,6 +161,44 @@ class TestClusterResize(api_base.FunctionalTest):
                                   headers={"Openstack-Api-Version":
                                            "container-infra 1.10"})
         self.assertEqual(202, response.status_code)
+
+    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
+    def test_resize_driver_validation_called(self, mock_get_driver):
+        fake_driver = mock.create_autospec(driver.Driver, instance=True)
+        mock_get_driver.return_value = fake_driver
+
+        response = self.post_json(
+            '/clusters/%s/actions/resize' % self.cluster_obj.uuid,
+            {"node_count": 5, "nodes_to_remove": []},
+            headers={"Openstack-Api-Version": "container-infra 1.10",
+                     "X-Roles": "member"})
+        self.assertEqual(202, response.status_code)
+        fake_driver.validate_cluster_resize.assert_called_once()
+        _ctx, cluster_arg, count_arg, remove_arg, ng_arg = (
+            fake_driver.validate_cluster_resize.call_args.args)
+        self.assertEqual(self.cluster_obj.uuid, cluster_arg.uuid)
+        self.assertEqual(5, count_arg)
+        self.assertEqual([], remove_arg)
+        self.assertEqual(self.cluster_obj.default_ng_worker.uuid, ng_arg.uuid)
+
+    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
+    def test_resize_driver_validation_rejected(self, mock_get_driver):
+        fake_driver = mock.create_autospec(driver.Driver, instance=True)
+        fake_driver.validate_cluster_resize.side_effect = (
+            exception.InvalidParameterValue(
+                err='node_count exceeds server_group_members quota'))
+        mock_get_driver.return_value = fake_driver
+
+        response = self.post_json(
+            '/clusters/%s/actions/resize' % self.cluster_obj.uuid,
+            {"node_count": 50},
+            headers={"Openstack-Api-Version": "container-infra 1.10",
+                     "X-Roles": "member"},
+            expect_errors=True)
+        self.assertEqual(400, response.status_code)
+        self.assertIn('node_count exceeds server_group_members quota',
+                      response.json['errors'][0]['detail'])
+        self.mock_cluster_resize.assert_not_called()
 
 
 class TestClusterUpgrade(api_base.FunctionalTest):
@@ -314,3 +354,65 @@ class TestClusterUpgrade(api_base.FunctionalTest):
                                            "container-infra 1.9"},
                                   expect_errors=True)
         self.assertEqual(409, response.status_code)
+
+    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
+    def test_upgrade_driver_validation_called(self, mock_get_driver):
+        fake_driver = mock.create_autospec(driver.Driver, instance=True)
+        mock_get_driver.return_value = fake_driver
+
+        cluster_upgrade_req = {
+            "cluster_template": "test_2",
+            "max_batch_size": 2,
+        }
+        response = self.post_json(
+            '/clusters/%s/actions/upgrade' % self.cluster_obj.uuid,
+            cluster_upgrade_req,
+            headers={"Openstack-Api-Version": "container-infra 1.9",
+                     "X-Roles": "member"})
+        self.assertEqual(202, response.status_code)
+        fake_driver.validate_cluster_upgrade.assert_called_once()
+        _ctx, cluster_arg, ct_arg, batch_arg, ng_arg = (
+            fake_driver.validate_cluster_upgrade.call_args.args)
+        self.assertEqual(self.cluster_obj.uuid, cluster_arg.uuid)
+        self.assertEqual(self.cluster_template2.uuid, ct_arg.uuid)
+        self.assertEqual(2, batch_arg)
+        self.assertEqual(self.cluster_obj.default_ng_worker.uuid, ng_arg.uuid)
+
+    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
+    def test_upgrade_driver_validation_omitted_batch_size_is_none(
+            self, mock_get_driver):
+        fake_driver = mock.create_autospec(driver.Driver, instance=True)
+        mock_get_driver.return_value = fake_driver
+
+        response = self.post_json(
+            '/clusters/%s/actions/upgrade' % self.cluster_obj.uuid,
+            {"cluster_template": "test_2"},
+            headers={"Openstack-Api-Version": "container-infra 1.9",
+                     "X-Roles": "member"})
+        self.assertEqual(202, response.status_code)
+        _ctx, _cluster, _ct, batch_arg, _ng = (
+            fake_driver.validate_cluster_upgrade.call_args.args)
+        self.assertIsNone(batch_arg)
+        self.assertIsNone(self.mock_cluster_upgrade.call_args.args[2])
+
+    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
+    def test_upgrade_driver_validation_rejected(self, mock_get_driver):
+        fake_driver = mock.create_autospec(driver.Driver, instance=True)
+        fake_driver.validate_cluster_upgrade.side_effect = (
+            exception.InvalidParameterValue(
+                err='cannot skip Kubernetes minor versions'))
+        mock_get_driver.return_value = fake_driver
+
+        cluster_upgrade_req = {
+            "cluster_template": "test_2",
+        }
+        response = self.post_json(
+            '/clusters/%s/actions/upgrade' % self.cluster_obj.uuid,
+            cluster_upgrade_req,
+            headers={"Openstack-Api-Version": "container-infra 1.9",
+                     "X-Roles": "member"},
+            expect_errors=True)
+        self.assertEqual(400, response.status_code)
+        self.assertIn('cannot skip Kubernetes minor versions',
+                      response.json['errors'][0]['detail'])
+        self.mock_cluster_upgrade.assert_not_called()
