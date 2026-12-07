@@ -25,6 +25,7 @@ from magnum.api.controllers.v1 import collection
 from magnum.api.controllers.v1 import types
 from magnum.api import expose
 from magnum.api import utils as api_utils
+from magnum.api import validation
 from magnum.common import clients
 from magnum.common import exception
 from magnum.common import policy
@@ -368,6 +369,14 @@ class NodeGroupController(base.Controller):
 
         new_obj = objects.NodeGroup(context, **nodegroup_dict)
         new_obj.uuid = uuid.uuid4()
+
+        cluster_driver = validation.get_driver_for_cluster(
+            context, cluster, ignore_missing=True)
+        if cluster_driver is not None:
+            cluster_driver.validate_nodegroup_create(
+                context, cluster.obj_clone(),
+                validation.prepare_object_for_validation(new_obj))
+
         pecan.request.rpcapi.nodegroup_create_async(cluster, new_obj)
         return NodeGroup.convert(new_obj)
 
@@ -436,5 +445,13 @@ class NodeGroupController(base.Controller):
             cli, nodegroup.flavor_id, boot_volume_size)
 
         _validate_node_count(nodegroup)
+
+        changed_fields = nodegroup.obj_what_changed()
+        cluster_driver = validation.get_driver_for_cluster(
+            context, cluster, ignore_missing=True)
+        if cluster_driver is not None:
+            cluster_driver.validate_nodegroup_update(
+                context, cluster.obj_clone(), nodegroup.obj_clone(),
+                changed_fields)
 
         return nodegroup
