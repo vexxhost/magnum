@@ -9,7 +9,7 @@ Generates and show CA certificates for cluster.
 Show details about the CA certificate for a cluster
 =======================================================
 
-.. rest_method:: GET /v1/certificates/{cluster_ident}?ca_cert_type={ca_cert_type}
+.. rest_method:: GET /v1/certificates/{cluster_ident}
 
 Show CA certificate details that are associated with the created cluster based on the
 given CA certificate type.
@@ -53,7 +53,7 @@ Response Example
 Generate the CA certificate for a cluster
 =============================================
 
-.. rest_method:: POST /v1/certificates/
+.. rest_method:: POST /v1/certificates
 
 Sign client key and generate the CA certificate for a cluster
 
@@ -104,10 +104,15 @@ Response Example
 Rotate the CA certificate for a cluster
 ===========================================
 
-.. rest_method:: PATCH /v1/certificates/
+.. rest_method:: PATCH /v1/certificates/{cluster_ident}
 
 Rotate the CA certificate for a cluster and invalidate all user
 certificates.
+
+.. note::
+
+   Not all cluster drivers support CA certificate rotation. If the driver of
+   the cluster does not, the request fails with ``400 Bad Request``.
 
 Response Codes
 --------------
@@ -125,4 +130,4 @@ Request
 
 .. rest_parameters:: parameters.yaml
 
-   - cluster: cluster_id
+  - cluster_ident: cluster_ident

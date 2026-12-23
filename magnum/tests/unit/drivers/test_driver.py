@@ -97,15 +97,6 @@ class _DummyDriver(driver.Driver):
     def delete_nodegroup(self, context, cluster, nodegroup):
         pass
 
-    def create_federation(self, context, federation):
-        pass
-
-    def update_federation(self, context, federation):
-        pass
-
-    def delete_federation(self, context, federation):
-        pass
-
 
 class TestDriverValidationHooks(base.TestCase):
 

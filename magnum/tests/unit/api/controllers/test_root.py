@@ -41,7 +41,7 @@ class TestRootController(api_base.FunctionalTest):
                                [{u'href': u'http://localhost/v1/',
                                  u'rel': u'self'}],
                            u'status': u'CURRENT',
-                           u'max_version': u'1.14',
+                           u'max_version': u'1.15',
                            u'min_version': u'1.1'}]}
 
         self.v1_expected = {
@@ -84,10 +84,6 @@ class TestRootController(api_base.FunctionalTest):
                             u'rel': u'self'},
                            {u'href': u'http://localhost/mservices/',
                             u'rel': u'bookmark'}],
-            u'federations': [{u'href': u'http://localhost/v1/federations/',
-                              u'rel': u'self'},
-                             {u'href': u'http://localhost/federations/',
-                              u'rel': u'bookmark'}],
             u'nodegroups': [{u'href': u'http://localhost/v1/clusters/'
                                       '{cluster_id}/nodegroups',
                              u'rel': u'self'},

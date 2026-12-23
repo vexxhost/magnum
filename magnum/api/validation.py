@@ -40,6 +40,9 @@ _MISSING_DRIVER_EXCEPTIONS = (
 
 cluster_update_allowed_properties = set(['node_count', 'health_status',
                                          'health_status_reason'])
+# NOTE: renaming a cluster is allowed from API microversion 1.15
+cluster_rename_allowed_properties = cluster_update_allowed_properties | {
+    'name'}
 federation_update_allowed_properties = set(['member_ids', 'properties'])
 
 
@@ -331,20 +334,12 @@ def _enforce_volume_storage_size(cluster_template, cluster):
                 'driver.' % (volume_size, storage_driver))
 
 
-def validate_cluster_properties(delta):
+def validate_cluster_properties(delta,
+                                allowed=cluster_update_allowed_properties):
 
-    update_disallowed_properties = delta - cluster_update_allowed_properties
+    update_disallowed_properties = delta - allowed
     if update_disallowed_properties:
         err = (_("cannot change cluster property(ies) %s.") %
-               ", ".join(update_disallowed_properties))
-        raise exception.InvalidParameterValue(err=err)
-
-
-def validate_federation_properties(delta):
-
-    update_disallowed_properties = delta - federation_update_allowed_properties
-    if update_disallowed_properties:
-        err = (_("cannot change federation property(ies) %s.") %
                ", ".join(update_disallowed_properties))
         raise exception.InvalidParameterValue(err=err)
 
