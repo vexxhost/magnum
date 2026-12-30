@@ -19,6 +19,57 @@ from magnum import objects
 from magnum.tests import base
 
 
+class ConcreteDriver(driver.Driver):
+    """A minimal concrete subclass used to exercise Driver's own defaults.
+
+    Each abstract method here simply calls through to the base class
+    implementation via super(), so calling these methods on an instance
+    of this class executes (and thus covers) the code living in
+    magnum/drivers/common/driver.py.
+    """
+
+    @property
+    def provides(self):
+        return super(ConcreteDriver, self).provides
+
+    def create_cluster(self, context, cluster, cluster_create_timeout):
+        return super(ConcreteDriver, self).create_cluster(
+            context, cluster, cluster_create_timeout)
+
+    def update_cluster(self, context, cluster, scale_manager=None,
+                       rollback=False):
+        return super(ConcreteDriver, self).update_cluster(
+            context, cluster, scale_manager, rollback)
+
+    def upgrade_cluster(self, context, cluster, cluster_template,
+                        max_batch_size, nodegroup, scale_manager=None,
+                        rollback=False):
+        return super(ConcreteDriver, self).upgrade_cluster(
+            context, cluster, cluster_template, max_batch_size, nodegroup,
+            scale_manager, rollback)
+
+    def delete_cluster(self, context, cluster):
+        return super(ConcreteDriver, self).delete_cluster(context, cluster)
+
+    def resize_cluster(self, context, cluster, resize_manager, node_count,
+                       nodes_to_remove, nodegroup=None):
+        return super(ConcreteDriver, self).resize_cluster(
+            context, cluster, resize_manager, node_count, nodes_to_remove,
+            nodegroup)
+
+    def create_nodegroup(self, context, cluster, nodegroup):
+        return super(ConcreteDriver, self).create_nodegroup(
+            context, cluster, nodegroup)
+
+    def update_nodegroup(self, context, cluster, nodegroup):
+        return super(ConcreteDriver, self).update_nodegroup(
+            context, cluster, nodegroup)
+
+    def delete_nodegroup(self, context, cluster, nodegroup):
+        return super(ConcreteDriver, self).delete_nodegroup(
+            context, cluster, nodegroup)
+
+
 class TestGetDefaultDriver(base.TestCase):
 
     def _make_entry_point(self, name):

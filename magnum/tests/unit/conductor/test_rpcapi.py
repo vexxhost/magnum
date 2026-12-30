@@ -13,7 +13,6 @@
 Unit Tests for :py:class:`magnum.conductor.rpcapi.API`.
 """
 
-import copy
 from unittest import mock
 
 
@@ -36,27 +35,35 @@ class RPCAPITestCase(base.DbTestCase):
 
     def _test_rpcapi(self, method, rpc_method, **kwargs):
         rpcapi_cls = kwargs.pop('rpcapi_cls', conductor_rpcapi.API)
+        # Some "_async" methods forward to the same underlying RPC message
+        # name as their synchronous counterpart (e.g. cluster_create_async
+        # sends 'cluster_create'). Allow callers to specify that name.
+        rpc_name = kwargs.pop('rpc_name', method)
+        kwargs.pop('version', None)
         rpcapi = rpcapi_cls(topic='fake-topic')
 
         expected_retval = 'hello world' if rpc_method == 'call' else None
 
-        expected_topic = 'fake-topic'
-        if 'host' in kwargs:
-            expected_topic += ".%s" % kwargs['host']
-
-        target = {
-            "topic": expected_topic,
-            "version": kwargs.pop('version', 1.0)
-        }
-        expected_msg = copy.deepcopy(kwargs)
+        # The versioned-objects indirection API callbacks
+        # (object_class_action_versions, object_action,
+        # object_backport_versions) accept their own explicit `context`
+        # argument and forward it as the first positional arg to
+        # self._client.call/cast, instead of relying on the API instance's
+        # self._context like every other RPC method does.
+        #
+        # Use a shallow copy here (not copy.deepcopy): the values are
+        # forwarded by reference all the way through to self._client.call,
+        # and some of them (e.g. versioned objects) don't implement
+        # value-based __eq__, so a deep copy would compare unequal to the
+        # original even when nothing is actually wrong.
+        expected_msg = dict(kwargs)
+        if 'context' in expected_msg:
+            expected_context = expected_msg.pop('context')
+        else:
+            expected_context = rpcapi._context
 
         self.fake_args = None
         self.fake_kwargs = None
-
-        def _fake_prepare_method(*args, **kwargs):
-            for kwd in kwargs:
-                self.assertEqual(target[kwd], kwargs[kwd])
-            return rpcapi._client
 
         def _fake_rpc_method(*args, **kwargs):
             self.fake_args = args
@@ -65,17 +72,13 @@ class RPCAPITestCase(base.DbTestCase):
                 return expected_retval
 
         with mock.patch.object(
-                rpcapi._client, "prepare", autospec=True) as mock_prepared:
-            mock_prepared.side_effect = _fake_prepare_method
+                rpcapi._client, rpc_method, autospec=True) as mock_method:
+            mock_method.side_effect = _fake_rpc_method
+            retval = getattr(rpcapi, method)(**kwargs)
+            self.assertEqual(expected_retval, retval)
 
-            with mock.patch.object(
-                    rpcapi._client, rpc_method, autospec=True) as mock_method:
-                mock_method.side_effect = _fake_rpc_method
-                retval = getattr(rpcapi, method)(**kwargs)
-                self.assertEqual(expected_retval, retval)
-                expected_args = [None, method, expected_msg]
-            for arg, expected_arg in zip(self.fake_args, expected_args):
-                self.assertEqual(expected_arg, arg)
+        self.assertEqual((expected_context, rpc_name), self.fake_args)
+        self.assertEqual(expected_msg, self.fake_kwargs)
 
     def test_cluster_create(self):
         self._test_rpcapi('cluster_create',
@@ -106,6 +109,146 @@ class RPCAPITestCase(base.DbTestCase):
                           health_status=ClusterHealthStatus.UNKNOWN,
                           health_status_reason={})
 
+    def test_cluster_create_async(self):
+        self._test_rpcapi('cluster_create_async',
+                          'cast',
+                          rpc_name='cluster_create',
+                          version='1.0',
+                          cluster=self.fake_cluster,
+                          master_count=3,
+                          node_count=4,
+                          create_timeout=15)
+
+    def test_cluster_delete_async(self):
+        self._test_rpcapi('cluster_delete_async',
+                          'cast',
+                          rpc_name='cluster_delete',
+                          version='1.0',
+                          uuid=self.fake_cluster['uuid'])
+
+    def test_cluster_update_async(self):
+        self._test_rpcapi('cluster_update_async',
+                          'cast',
+                          rpc_name='cluster_update',
+                          version='1.1',
+                          cluster=self.fake_cluster['name'],
+                          node_count=2,
+                          health_status=ClusterHealthStatus.UNKNOWN,
+                          health_status_reason={},
+                          rollback=False)
+
+    def test_cluster_resize(self):
+        self._test_rpcapi('cluster_resize',
+                          'call',
+                          version='1.0',
+                          cluster=self.fake_cluster,
+                          node_count=2,
+                          nodes_to_remove=[],
+                          nodegroup=self.fake_nodegroups['worker'])
+
+    def test_cluster_resize_async(self):
+        self._test_rpcapi('cluster_resize_async',
+                          'cast',
+                          rpc_name='cluster_resize',
+                          version='1.0',
+                          cluster=self.fake_cluster,
+                          node_count=2,
+                          nodes_to_remove=[],
+                          nodegroup=self.fake_nodegroups['worker'])
+
+    def test_cluster_upgrade(self):
+        cluster_template = self.fake_cluster['cluster_template_id']
+        self._test_rpcapi('cluster_upgrade',
+                          'call',
+                          version='1.0',
+                          cluster=self.fake_cluster,
+                          cluster_template=cluster_template,
+                          max_batch_size=1,
+                          nodegroup=self.fake_nodegroups['worker'])
+
+    def test_cluster_upgrade_async(self):
+        cluster_template = self.fake_cluster['cluster_template_id']
+        self._test_rpcapi('cluster_upgrade_async',
+                          'call',
+                          rpc_name='cluster_upgrade',
+                          version='1.0',
+                          cluster=self.fake_cluster,
+                          cluster_template=cluster_template,
+                          max_batch_size=1,
+                          nodegroup=self.fake_nodegroups['worker'])
+
+    def test_rotate_ca_certificate(self):
+        self._test_rpcapi('rotate_ca_certificate',
+                          'call',
+                          version='1.0',
+                          cluster=self.fake_cluster)
+
+    def test_object_class_action_versions(self):
+        self._test_rpcapi('object_class_action_versions',
+                          'call',
+                          version='1.0',
+                          context=None,
+                          objname='FakeObject',
+                          objmethod='fake_method',
+                          object_versions={'FakeObject': '1.0'},
+                          args=[],
+                          kwargs={})
+
+    def test_object_action(self):
+        self._test_rpcapi('object_action',
+                          'call',
+                          version='1.0',
+                          context=None,
+                          objinst='fake-objinst',
+                          objmethod='fake_method',
+                          args=[],
+                          kwargs={})
+
+    def test_object_backport_versions(self):
+        self._test_rpcapi('object_backport_versions',
+                          'call',
+                          version='1.0',
+                          context=None,
+                          objinst='fake-objinst',
+                          object_versions={'FakeObject': '1.0'})
+
+    def test_nodegroup_create_async(self):
+        self._test_rpcapi('nodegroup_create_async',
+                          'cast',
+                          rpc_name='nodegroup_create',
+                          version='1.0',
+                          cluster=self.fake_cluster,
+                          nodegroup=self.fake_nodegroups['worker'])
+
+    def test_nodegroup_delete_async(self):
+        self._test_rpcapi('nodegroup_delete_async',
+                          'cast',
+                          rpc_name='nodegroup_delete',
+                          version='1.0',
+                          cluster=self.fake_cluster,
+                          nodegroup=self.fake_nodegroups['worker'])
+
+    def test_nodegroup_update_async(self):
+        self._test_rpcapi('nodegroup_update_async',
+                          'cast',
+                          rpc_name='nodegroup_update',
+                          version='1.0',
+                          cluster=self.fake_cluster,
+                          nodegroup=self.fake_nodegroups['worker'])
+
+    def test_credential_rotate(self):
+        self._test_rpcapi('credential_rotate',
+                          'call',
+                          version='1.0',
+                          cluster=self.fake_cluster)
+
+    def test_credential_rotate_async(self):
+        self._test_rpcapi('credential_rotate_async',
+                          'cast',
+                          rpc_name='credential_rotate',
+                          version='1.0',
+                          cluster=self.fake_cluster)
+
     def test_ping_conductor(self):
         self._test_rpcapi('ping_conductor',
                           'call',
@@ -123,7 +266,8 @@ class RPCAPITestCase(base.DbTestCase):
         self._test_rpcapi('get_ca_certificate',
                           'call',
                           version='1.0',
-                          cluster=self.fake_cluster)
+                          cluster=self.fake_cluster,
+                          ca_cert_type=None)
 
     def test_nodegroup_create(self):
         self._test_rpcapi('nodegroup_create',
